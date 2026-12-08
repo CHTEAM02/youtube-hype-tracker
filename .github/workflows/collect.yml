@@ -1,0 +1,69 @@
+name: collect
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"   # every 2 hours (UTC); GitHub may delay scheduled runs a bit
+  workflow_dispatch:          # "Run workflow" button in the Actions tab
+  push:
+    branches: [main]
+    paths: ["config.json", "collector/**", "site/**", ".github/workflows/**"]
+
+permissions:
+  contents: write   # push snapshots to the `data` branch
+  pages: write
+  id-token: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Snapshot history lives on the `data` branch (one commit, force-pushed each run,
+      # so the repository does not grow).
+      - name: Restore snapshot state
+        run: |
+          mkdir -p state
+          if git ls-remote --exit-code --heads origin data >/dev/null; then
+            git fetch --depth=1 origin data
+            git show origin/data:state.json > state/state.json || true
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Collect
+        env:
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
+        run: |
+          if [ -z "$YT_API_KEY" ]; then
+            echo "::warning::YT_API_KEY secret is not set - running with fake test data"
+            python collector/collect.py --mock
+          else
+            python collector/collect.py
+          fi
+
+      - name: Save snapshot state
+        run: |
+          cd state
+          git init -q -b data
+          git config user.name "hype-bot"
+          git config user.email "hype-bot@users.noreply.github.com"
+          git add state.json
+          git commit -q -m "state $(date -u +%FT%TZ)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data:data
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,5 @@
+state/
+site/data.json
+__pycache__/
+*.tmp
+.claude/

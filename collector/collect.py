@@ -1,0 +1,364 @@
+"""YouTube hype collector.
+
+One run = discover candidate videos (popular charts per region/category, keyword
+search once a day), re-read stats of every tracked video, store a snapshot, compute
+hype metrics from snapshot deltas, and write site/data.json for the dashboard.
+
+Usage:
+  YT_API_KEY=... python collector/collect.py
+  python collector/collect.py --mock [--now 2026-12-08T10:00:00Z]   # no key needed
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from youtube_api import ApiError, QuotaExceeded, YouTubeClient  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+CATEGORY_NAMES = {
+    "1": "영화/애니", "2": "자동차", "10": "음악", "15": "반려동물", "17": "스포츠",
+    "19": "여행", "20": "게임", "22": "인물/블로그", "23": "코미디", "24": "엔터테인먼트",
+    "25": "뉴스/정치", "26": "노하우/스타일", "27": "교육", "28": "과학기술", "29": "비영리/사회",
+}
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def duration_sec(iso_dur):
+    m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso_dur or "")
+    if not m:
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def save_json(path, obj, compact=True):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if compact \
+        else json.dumps(obj, ensure_ascii=False, indent=2)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------- state updates
+
+def upsert_video(state, item, now_min, source, region):
+    vid = item["id"]
+    sn, st, cd = item.get("snippet", {}), item.get("statistics", {}), item.get("contentDetails", {})
+    v = state["videos"].setdefault(vid, {"snaps": [], "sources": {}, "regions": []})
+    v.update({
+        "title": sn.get("title", ""),
+        "channel": sn.get("channelTitle", ""),
+        "channelId": sn.get("channelId", ""),
+        "cat": sn.get("categoryId", ""),
+        "published": sn.get("publishedAt", ""),
+        "dur": duration_sec(cd.get("duration")),
+        "tags": (sn.get("tags") or [])[:10],
+        "lang": sn.get("defaultAudioLanguage") or sn.get("defaultLanguage") or "",
+        "statsHidden": "likeCount" not in st,
+    })
+    if region and region not in v["regions"]:
+        v["regions"].append(region)
+    if source:
+        v["sources"][source] = now_min
+    snap = [now_min, int(st.get("viewCount", 0)), int(st.get("likeCount", 0)), int(st.get("commentCount", 0))]
+    if v["snaps"] and v["snaps"][-1][0] == now_min:
+        v["snaps"][-1] = snap
+    else:
+        v["snaps"].append(snap)
+
+
+def discover(client, cfg, state, now, now_min, log):
+    fetched = set()
+    for reg in cfg["regions"]:
+        code = reg["code"]
+        jobs = [(None, cfg.get("chart_pages", 1))] + [(c, 1) for c in cfg.get("chart_categories", [])]
+        for cat, pages in jobs:
+            skip_key = f"{code}:{cat}"
+            if cat and state["unsupported_charts"].get(skip_key, 0) > now_min:
+                continue
+            try:
+                items = client.popular(code, cat, pages)
+            except ApiError as e:
+                if e.status in (400, 404):
+                    # Not every category has a chart in every region; retry in a week.
+                    state["unsupported_charts"][skip_key] = now_min + 7 * 24 * 60
+                    log.append(f"chart {skip_key} unavailable ({e.reason})")
+                    continue
+                raise
+            source = f"chart:{code}" + (f":{cat}" if cat else "")
+            for rank, item in enumerate(items, 1):
+                upsert_video(state, item, now_min, source, code)
+                state["videos"][item["id"]]["sources"][source] = now_min
+                state["videos"][item["id"]].setdefault("ranks", {})[source] = rank
+                fetched.add(item["id"])
+
+    keywords = cfg.get("keywords") or []
+    due = now_min - state.get("last_search_min", 0) >= cfg.get("search_every_hours", 24) * 60 - 30
+    changed = state.get("last_keywords") != keywords  # edited config → search right away
+    if keywords and (due or changed):
+        after = iso(now - timedelta(days=cfg.get("search_window_days", 3)))
+        langs = {r["code"]: r.get("lang", "") for r in cfg["regions"]}
+        new_ids = {}
+        for kw in keywords:
+            q, regions = (kw, ["KR"]) if isinstance(kw, str) else (kw["q"], kw.get("regions", ["KR"]))
+            for code in regions:
+                for vid in client.search_ids(q, code, langs.get(code, ""), after):
+                    new_ids.setdefault(vid, set()).add((f"kw:{q}", code))
+        items = client.videos([i for i in new_ids if i not in fetched])
+        for item in items:
+            for source, code in new_ids[item["id"]]:
+                upsert_video(state, item, now_min, source, code)
+            fetched.add(item["id"])
+        # Videos already fetched from charts just get the keyword tag.
+        for vid, tags in new_ids.items():
+            if vid in state["videos"]:
+                for source, code in tags:
+                    state["videos"][vid]["sources"][source] = now_min
+        state["last_search_min"] = now_min
+        state["last_keywords"] = keywords
+        log.append(f"keyword search: {len(new_ids)} videos for {len(keywords)} keywords")
+    return fetched
+
+
+def prune(cfg, state, now, now_min):
+    keep_min = cfg.get("snapshot_keep_hours", 72) * 60
+    track_days = cfg.get("track_days", 7)
+    recent_source = now_min - 48 * 60
+    for vid in list(state["videos"]):
+        v = state["videos"][vid]
+        age_days = (now - parse_iso(v["published"])).total_seconds() / 86400 if v.get("published") else 999
+        seen_recently = any(t >= recent_source for t in v["sources"].values())
+        if age_days > track_days and not seen_recently:
+            del state["videos"][vid]
+            continue
+        # Keep the newest snapshot at least; drop the rest beyond the window.
+        v["snaps"] = [s for s in v["snaps"] if s[0] >= now_min - keep_min] or v["snaps"][-1:]
+        v["sources"] = {k: t for k, t in v["sources"].items() if t >= now_min - track_days * 1440}
+    # Cap: drop the slowest videos if we track too many.
+    cap = cfg.get("max_tracked", 4000)
+    if len(state["videos"]) > cap:
+        ranked = sorted(state["videos"], key=lambda i: state["videos"][i].get("score", 0), reverse=True)
+        for vid in ranked[cap:]:
+            del state["videos"][vid]
+
+
+def refresh_tracked(client, state, fetched, now_min):
+    stale = [vid for vid in state["videos"] if vid not in fetched]
+    items = client.videos(stale)
+    returned = set()
+    for item in items:
+        upsert_video(state, item, now_min, None, None)
+        returned.add(item["id"])
+    # Deleted / private videos no longer come back from the API.
+    for vid in set(stale) - returned:
+        del state["videos"][vid]
+
+
+def detect_shorts(client, cfg, state):
+    limit = cfg.get("shorts_max_seconds", 180)
+    todo = [vid for vid, v in state["videos"].items()
+            if "short" not in v and v.get("dur") is not None]
+    for vid in todo:
+        if state["videos"][vid]["dur"] > limit:
+            state["videos"][vid]["short"] = False
+    todo = [vid for vid in todo if "short" not in state["videos"][vid]][:400]
+    if not todo:
+        return
+    if cfg.get("shorts_check_via_url", True):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(client.is_short_url, todo))
+    else:
+        results = [None] * len(todo)
+    for vid, res in zip(todo, results):
+        v = state["videos"][vid]
+        if res is None:  # fall back to a heuristic, try the URL again next run
+            v["shortGuess"] = v["dur"] <= 60 or "#shorts" in v["title"].lower()
+        else:
+            v["short"] = res
+            v.pop("shortGuess", None)
+
+
+def refresh_channels(client, state, now_min):
+    ch = state["channels"]
+    want = {v["channelId"] for v in state["videos"].values() if v.get("channelId")}
+    stale = [c for c in want if now_min - ch.get(c, {}).get("t", 0) > 3 * 1440]
+    for item in client.channels(stale):
+        subs = item.get("statistics", {})
+        ch[item["id"]] = {"subs": None if subs.get("hiddenSubscriberCount") else int(subs.get("subscriberCount", 0)),
+                          "t": now_min}
+    for c in list(ch):
+        if c not in want:
+            del ch[c]
+
+
+# ---------------------------------------------------------------- metrics
+
+def rate_between(snaps, start_min, end_min):
+    """Views/hour between the snapshots nearest to start and end (None if too short)."""
+    if len(snaps) < 2:
+        return None
+    a = min(snaps, key=lambda s: abs(s[0] - start_min))
+    b = min(snaps, key=lambda s: abs(s[0] - end_min))
+    hours = (b[0] - a[0]) / 60
+    if hours < 1.5:
+        return None
+    return max(b[1] - a[1], 0) / hours
+
+
+def compute_metrics(cfg, state, now, now_min):
+    w = cfg.get("velocity_window_hours", 6) * 60
+    for v in state["videos"].values():
+        snaps = v["snaps"]
+        views, likes, comments = snaps[-1][1:]
+        age_h = max((now - parse_iso(v["published"])).total_seconds() / 3600, 0.5)
+        lifetime = views / age_h
+        recent = rate_between(snaps, now_min - w, now_min)
+        prev = rate_between(snaps, now_min - 2 * w, now_min - w)
+        # Not enough of a gap between the two windows → no acceleration yet.
+        accel = (recent / prev) if (recent is not None and prev) else None
+        eng = (likes + 2 * comments) / views * 100 if views else 0
+        subs = state["channels"].get(v.get("channelId"), {}).get("subs")
+        base = recent if recent is not None else lifetime
+        momentum = min(max(accel, 0.5), 3.0) if accel else 1.0
+        eng_factor = 1 + min(eng, 15) / 30
+        score = base * math.sqrt(momentum) * eng_factor
+        v.update({
+            "ageH": round(age_h, 1), "views": views, "likes": likes, "comments": comments,
+            "vphLife": round(lifetime), "vphNow": None if recent is None else round(recent),
+            "accel": None if accel is None else round(accel, 2),
+            "eng": round(eng, 2), "subs": subs,
+            "outlier": round(views / subs, 2) if subs else None,
+            "score": round(score),
+        })
+
+
+# ---------------------------------------------------------------- output
+
+def spark(snaps, now_min, hours=48, points=16):
+    pts = [s for s in snaps if s[0] >= now_min - hours * 60]
+    if len(pts) > points:
+        step = (len(pts) - 1) / (points - 1)
+        pts = [pts[round(i * step)] for i in range(points)]
+    return [[s[0] - now_min, s[1]] for s in pts]
+
+
+def build_site_data(cfg, state, now, now_min, run_info):
+    videos = []
+    for vid, v in state["videos"].items():
+        if v["ageH"] > cfg.get("track_days", 7) * 24:
+            continue
+        is_short = v.get("short", v.get("shortGuess", False))
+        sources = sorted(v["sources"])
+        videos.append({
+            "id": vid, "t": v["title"], "ch": v["channel"], "chId": v["channelId"],
+            "cat": v["cat"], "pub": v["published"], "dur": v["dur"], "short": bool(is_short),
+            "shortSure": "short" in v, "reg": v["regions"], "src": sources,
+            "kw": [s[3:] for s in sources if s.startswith("kw:")],
+            "rank": min(v.get("ranks", {}).values(), default=None),
+            "tags": v.get("tags", []),
+            "ageH": v["ageH"], "views": v["views"], "likes": v["likes"], "comments": v["comments"],
+            "hidden": v.get("statsHidden", False),
+            "vphLife": v["vphLife"], "vphNow": v["vphNow"], "accel": v["accel"],
+            "eng": v["eng"], "subs": v["subs"], "outlier": v["outlier"], "score": v["score"],
+            "spark": spark(v["snaps"], now_min),
+        })
+    videos.sort(key=lambda x: x["score"], reverse=True)
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    return {
+        "generatedAt": iso(now),
+        "regions": cfg["regions"],
+        "categories": CATEGORY_NAMES,
+        "keywords": [k if isinstance(k, str) else k["q"] for k in cfg.get("keywords", [])],
+        "configUrl": f"https://github.com/{repo}/edit/main/config.json" if repo else "",
+        "run": run_info,
+        "videos": videos,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mock", action="store_true", help="use fake data instead of the real API")
+    ap.add_argument("--now", help="override current time (ISO, mock testing)")
+    ap.add_argument("--config", default=str(ROOT / "config.json"))
+    ap.add_argument("--state", default=str(ROOT / "state" / "state.json"))
+    ap.add_argument("--out", default=str(ROOT / "site" / "data.json"))
+    args = ap.parse_args()
+
+    cfg = load_json(args.config, None)
+    now = parse_iso(args.now) if args.now else datetime.now(timezone.utc).replace(microsecond=0)
+    now_min = int(now.timestamp() // 60)
+
+    state = load_json(args.state, {})
+    mode = "mock" if args.mock else "live"
+    if state.get("mode", mode) != mode:  # switching mock <-> live: start fresh
+        state = {}
+    state["mode"] = mode
+    state.setdefault("videos", {})
+    state.setdefault("channels", {})
+    state.setdefault("unsupported_charts", {})
+    state.setdefault("quota", {})
+
+    # Daily budget shared across runs (YouTube resets quota at midnight Pacific time).
+    day = (now - timedelta(hours=8)).strftime("%Y-%m-%d")
+    used_today = state["quota"].get(day, 0)
+    budget = max(cfg.get("daily_quota_budget", 9000) - used_today, 0)
+
+    if args.mock:
+        from mock_api import MockClient
+        client = MockClient(now, budget)
+    else:
+        key = os.environ.get("YT_API_KEY")
+        if not key:
+            sys.exit("YT_API_KEY is not set (or run with --mock)")
+        client = YouTubeClient(key, budget)
+
+    log, status = [], "ok"
+    try:
+        fetched = discover(client, cfg, state, now, now_min, log)
+        prune(cfg, state, now, now_min)
+        refresh_tracked(client, state, fetched, now_min)
+        refresh_channels(client, state, now_min)
+    except QuotaExceeded as e:
+        status = "quota"
+        log.append(f"stopped early: {e}")
+    detect_shorts(client, cfg, state)
+    # Videos discovered this run but never refreshed (quota stop) may lack fields.
+    state["videos"] = {k: v for k, v in state["videos"].items() if v.get("snaps") and v.get("published")}
+    compute_metrics(cfg, state, now, now_min)
+
+    state["quota"][day] = used_today + client.used
+    state["quota"] = dict(sorted(state["quota"].items())[-14:])
+    run_info = {"status": status, "units": client.used, "unitsToday": state["quota"][day],
+                "tracked": len(state["videos"]), "log": log, "mock": args.mock}
+    save_json(args.state, state)
+    save_json(args.out, build_site_data(cfg, state, now, now_min, run_info))
+    print(json.dumps(run_info, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

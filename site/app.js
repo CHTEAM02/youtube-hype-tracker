@@ -2,7 +2,7 @@
 
 const PAGE = 40;
 const S = Object.assign({
-  format: "long", region: "all", period: "168", sort: "score", q: "",
+  format: "long", region: "KR", period: "168", sort: "score", q: "",
   cat: null, kw: null, signal: null,
 }, JSON.parse(localStorage.getItem("hype-filters") || "{}"));
 let DATA = null;

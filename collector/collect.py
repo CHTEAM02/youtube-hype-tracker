@@ -186,11 +186,16 @@ def detect_shorts(client, cfg, state):
     for vid in todo:
         if state["videos"][vid]["dur"] > limit:
             state["videos"][vid]["short"] = False
-    todo = [vid for vid in todo if "short" not in state["videos"][vid]][:400]
+    todo = [vid for vid in todo if "short" not in state["videos"][vid]]
+    # Everything unchecked gets a heuristic guess first; URL checks below overwrite it.
+    for vid in todo:
+        v = state["videos"][vid]
+        v["shortGuess"] = v["dur"] <= 60 or "#shorts" in v["title"].lower()
+    todo = todo[:cfg.get("shorts_checks_per_run", 1500)]
     if not todo:
         return
     if cfg.get("shorts_check_via_url", True):
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=16) as pool:
             results = list(pool.map(client.is_short_url, todo))
     else:
         results = [None] * len(todo)

@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import digest  # noqa: E402
+from ai_label import ai_label  # noqa: E402
 from youtube_api import ApiError, QuotaExceeded, YouTubeClient  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,6 +101,7 @@ def upsert_video(state, item, now_min, source, region):
         "tags": (sn.get("tags") or [])[:10],
         "lang": sn.get("defaultAudioLanguage") or sn.get("defaultLanguage") or "",
         "statsHidden": "likeCount" not in st,
+        "ai": ai_label(sn.get("title", ""), sn.get("tags") or [], sn.get("description", "")),
     })
     if region and region not in v["regions"]:
         v["regions"].append(region)
@@ -386,7 +388,7 @@ def build_site_data(cfg, state, now, now_min, run_info):
         videos.append({
             "id": vid, "t": v["title"], "ch": v["channel"], "chId": v["channelId"],
             "cat": v["cat"], "pub": v["published"], "dur": v["dur"], "short": bool(is_short),
-            "shortSure": "short" in v, "reg": v["regions"], "lang": lang_of(v),
+            "shortSure": "short" in v, "reg": v["regions"], "lang": lang_of(v), "ai": v.get("ai"),
             "kw": [s[3:] for s in sources if s.startswith("kw:") and s[3:] in kw_regions],
             "rank": min(v.get("ranks", {}).values(), default=None),
             "tags": v.get("tags", []),

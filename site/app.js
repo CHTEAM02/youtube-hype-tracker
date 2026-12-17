@@ -63,6 +63,7 @@ const SHELL = `
       </select>
       <input id="q" type="search" placeholder="제목·채널·태그 검색" aria-label="검색" />
     </div>
+    <div class="chips" id="ai" aria-label="AI 사용 표기"></div>
     <div class="chips" id="chans" aria-label="채널"></div>
     <div class="chips" id="mults" aria-label="구독자 대비 배율"></div>
     <div class="chips" id="sizes" aria-label="채널 크기"></div>
@@ -96,6 +97,7 @@ const SHELL = `
       <b>평소 대비</b>: 조회수 ÷ 그 채널의 올린 지 7일 넘은 최근 영상들의 중앙값 (경쟁 채널만) ·
       <b>하이프 지수</b>: 현재 속도 × √가속도 × 참여율 보정.</p>
     <p>언어는 제목의 문자를 먼저 보고, 알 수 없으면 업로더가 설정한 언어를 씁니다. 로마자로 쓴 다른 언어 제목은 영어로 잡힐 수 있습니다.</p>
+    <p><b>AI 사용 표기</b>는 업로더가 제목·태그·설명에 AI로 만들었다고 직접 적은 영상입니다. YouTube의 "변경되었거나 합성된 콘텐츠" 체크 여부는 공식 API가 알려주지 않아, 체크만 하고 글로 적지 않은 영상은 "표기 없음"에 들어갑니다.</p>
     <p>숏폼 판별은 youtube.com/shorts 주소 확인 결과이며, 확인 전에는 “추정”으로 표시합니다. 데이터: YouTube Data API v3.</p>
   </footer>
 </div>
@@ -108,7 +110,7 @@ const S = Object.assign({
   format: "long", region: "KR", period: "168", sort: "score", q: "",
   cat: null, kw: null, signal: null,
   view: "hype", mult: 5, size: "all", minViews: 10000,
-  lang: "all", minEng: "0", chan: null,
+  lang: "all", minEng: "0", chan: null, ai: "all",
 }, JSON.parse(localStorage.getItem("hype-filters") || "{}"));
 let DATA = null;
 let shown = PAGE;
@@ -166,12 +168,15 @@ function matchesLang(v) {
   return S.lang === "etc" ? !["ko", "en", "ja"].includes(v.lang) : v.lang === S.lang;
 }
 
-function basePool() {
+const AI_FILTERS = { all: "전체", yes: "AI 사용 표기", no: "표기 없음" };
+const matchesAi = (v, k) => k === "all" || (k === "yes") === !!v.ai;
+
+function basePool(ai = S.ai) {
   // The population the signal thresholds are computed on. Watched channels ignore the region:
   // their uploads are tracked directly, whether or not they reach a regional chart.
   return DATA.videos.filter((v) =>
     (S.view === "watch" ? watched(v) : S.region === "all" || v.reg.includes(S.region)) &&
-    matchesLang(v) && (+S.minEng === 0 || (!v.hidden && v.eng >= +S.minEng)) &&
+    matchesLang(v) && matchesAi(v, ai) && (+S.minEng === 0 || (!v.hidden && v.eng >= +S.minEng)) &&
     (S.format === "all" || (S.format === "short") === v.short) &&
     v.ageH <= +S.period);
 }
@@ -260,6 +265,16 @@ function renderChips(pool, t) {
   $("cats").replaceChildren(h("span", { class: "chip-label" }, "카테고리"),
     chip("전체", !S.cat, () => { S.cat = null; update(); }),
     ...cats.map(([c, n]) => chip(catName(c), S.cat === c, () => { S.cat = S.cat === c ? null : c; update(); }, n)));
+}
+
+// Each count shows how many videos picking that chip would list.
+function renderAiChips(t) {
+  const any = basePool("all");
+  const pool = S.view === "outlier" || S.view === "insight" ? any.filter((v) => eligible(v) && isHit(v)) : any;
+  const list = S.view === "insight" ? pool : apply(pool, t);
+  $("ai").replaceChildren(h("span", { class: "chip-label" }, "AI"),
+    ...Object.entries(AI_FILTERS).map(([k, label]) =>
+      chip(label, S.ai === k, () => { S.ai = k; update(); }, list.filter((v) => matchesAi(v, k)).length)));
 }
 
 function regionKeywords() {
@@ -429,6 +444,7 @@ function badges(v, t) {
   out.push(h("span", { class: "badge" }, catName(v.cat)));
   for (const k of v.kw) out.push(h("span", { class: "badge" }, "#" + k));
   if (v.short) out.push(h("span", { class: "badge" }, v.shortSure ? "숏폼" : "숏폼(추정)"));
+  if (v.ai) out.push(h("span", { class: "badge", title: v.ai }, "AI 사용 표기"));
   if (v.reg.length) out.push(h("span", { class: "badge" }, v.reg.join("·")));
   return out;
 }
@@ -456,6 +472,7 @@ function item(v, i, t) {
         ` · ${ago(v.ageH)} · ${dur(v.dur)}`,
         v.subs ? ` · 구독자 ${fmt(v.subs)}` : ""),
       h("div", { class: "badges" }, badges(v, t)),
+      S.ai === "yes" ? h("div", { class: "sub-line" }, `표기 내용: “${v.ai}”`) : null,
       h("div", { class: "stats" },
         stat("조회수", fmt(v.views)),
         stat("현재 속도", fmt(speed(v)) + "/시간" + (v.vphNow == null ? "*" : "")),
@@ -511,6 +528,7 @@ function update(resetPaging = true) {
   };
   const pool = S.view === "outlier" ? raw.filter((v) => eligible(v) && isHit(v)) : raw;
   const list = apply(pool, t);
+  renderAiChips(t);
   renderChannelChips(raw);
   renderOutlierChips(raw);
   if (saved) return renderSaved();
@@ -724,7 +742,7 @@ function keywordReport() {
       h("thead", {}, h("tr", {}, ["키워드", "평가", "5배 이상", "지역", "찾은 영상", "현지 언어", "중간 참여율"].map((x) => h("th", { scope: "col" }, x)))),
       h("tbody", {}, rows.map((r) => h("tr", {},
         h("td", {}, h("button", { class: "link", onclick: () =>
-          setView("outlier", { kw: r.k, region: r.code, format: "all", lang: "all", minEng: "0", period: "168", size: "all", minViews: 10000, mult: 5 }) }, r.k)),
+          setView("outlier", { kw: r.k, region: r.code, format: "all", lang: "all", ai: "all", minEng: "0", period: "168", size: "all", minViews: 10000, mult: 5 }) }, r.k)),
         h("td", {}, verdict(r)), h("td", {}, `${r.hits} (${pct100(r.rate)})`),
         h("td", {}, r.code), h("td", {}, r.n), h("td", {}, r.n ? pct100(r.own / r.n) : "–"),
         h("td", {}, r.eng == null ? "–" : r.eng.toFixed(1) + "%"))))))

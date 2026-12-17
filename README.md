@@ -9,6 +9,7 @@
 ```
 config.json              지역·키워드·경쟁 채널·수집 설정 (여기만 고치면 됨)
 collector/collect.py     수집기: 후보 발굴 → 통계 재조회 → 스냅샷 → 지표 계산 → site/data.json
+collector/ai_label.py    제목·태그·설명에서 AI 제작 표기 찾기
 collector/digest.py      오늘의 추천 선정 + 텔레그램 발송
 collector/youtube_api.py YouTube Data API v3 호출 (표준 라이브러리만 사용)
 collector/mock_api.py    API 키 없이 테스트하는 가짜 데이터
@@ -39,6 +40,8 @@ site/                    대시보드 (index.html, app.js, style.css)
 - **경쟁 채널**: `channels`에 등록한 채널의 새 영상과 "평소 대비" 배율 (최근 영상 중 7일 지난 것의 중앙값과 비교).
 - **분석**: 잘 터진 제목의 형식·단어, 키워드 성적표.
 - **보관함**: 저장한 영상과 메모. 브라우저에만 저장되며 CSV로 내려받을 수 있습니다. 저장 당시 통계는 30일 뒤 지워집니다.
+
+**AI 필터**: "AI 사용 표기"는 업로더가 제목·태그·설명에 AI로 만들었다고 적은 영상입니다 (`collector/ai_label.py`). YouTube의 "변경되었거나 합성된 콘텐츠" 체크 값은 공식 API가 돌려주지 않아 쓸 수 없습니다.
 
 **구독자 대비 탭**: 배율(2/5/10/50배), 채널 구독자 규모, 최소 조회수로 좁혀 봅니다.
 구독자 1천 명 미만 채널과 YouTube가 자동 생성한 음원 채널(`- Topic`)은 배율이 부풀려지므로 제외합니다.

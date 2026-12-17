@@ -62,7 +62,7 @@ h2 { font-size: 1rem; margin: 0 0 12px; }
 .digest .title { -webkit-line-clamp: 1; }
 .notice p { margin: 0 0 10px; font-size: 0.88rem; }
 .notice pre { margin: 0 0 10px; padding: 10px; border-radius: 8px; background: var(--surface-2); font-size: 0.82rem; overflow-x: auto; }
-.save { border: 1px solid var(--border); background: none; color: var(--text-secondary); border-radius: 6px;
+.save { white-space: nowrap; flex: none; border: 1px solid var(--border); background: none; color: var(--text-secondary); border-radius: 6px;
   font: inherit; font-size: 0.75rem; padding: 4px 10px; cursor: pointer; }
 .save:hover { border-color: var(--series-1); }
 .save.on { border-color: var(--text-primary); color: var(--text-primary); font-weight: 600; }

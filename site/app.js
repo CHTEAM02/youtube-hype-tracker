@@ -9,7 +9,7 @@ const SHELL = `
       <h1>YouTube 하이프 트래커</h1>
       <p class="meta" id="meta">데이터 불러오는 중…</p>
     </div>
-    <a class="btn" id="configLink" target="_blank" rel="noopener" hidden>키워드·채널 설정</a>
+    <a class="btn" id="configLink" target="_blank" rel="noopener" hidden>설정</a>
   </header>
 
   <nav class="views" id="views" aria-label="보기">

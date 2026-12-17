@@ -14,12 +14,15 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import digest  # noqa: E402
 from youtube_api import ApiError, QuotaExceeded, YouTubeClient  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +48,23 @@ def duration_sec(iso_dur):
         return None
     d, h, mi, s = (int(x or 0) for x in m.groups())
     return d * 86400 + h * 3600 + mi * 60 + s
+
+
+SCRIPTS = [("ko", "[\uac00-\ud7a3]"), ("ja", "[\u3040-\u30ff]"), ("hi", "[\u0900-\u097f]"),
+           ("other", "[\u0400-\u04ff\u0590-\u06ff\u0980-\u0e7f]")]
+
+
+def lang_of(v):
+    """Language of a video. The uploader's setting is often wrong, so the title's script wins."""
+    title = re.sub(r"#\S+", " ", v["title"])
+    title = title if re.search(r"\w", title) else v["title"]
+    for lang, pattern in SCRIPTS:
+        if re.search(pattern, title):
+            return lang
+    declared = (v.get("lang") or "").lower().split("-")[0]
+    if re.search("[\u4e00-\u9fff]", title):
+        return declared if declared in ("ja", "ko") else "zh"
+    return declared if declared not in ("und", "zxx") else ""
 
 
 def load_json(path, default):
@@ -117,18 +137,23 @@ def discover(client, cfg, state, now, now_min, log):
                 state["videos"][item["id"]].setdefault("ranks", {})[source] = rank
                 fetched.add(item["id"])
 
-    keywords = cfg.get("keywords") or []
-    due = now_min - state.get("last_search_min", 0) >= cfg.get("search_every_hours", 24) * 60 - 30
-    changed = state.get("last_keywords") != keywords  # edited config → search right away
-    if keywords and (due or changed):
+    # Every keyword+region pair has its own timer, so adding one keyword searches only that one.
+    searched = state.setdefault("searched", {})
+    if state.get("last_keywords"):  # state written before per-pair timers existed
+        for pair in keyword_pairs(state.pop("last_keywords")):
+            searched.setdefault("|".join(pair), state.get("last_search_min", 0))
+    every = cfg.get("search_every_hours", 24) * 60 - 30
+    pairs = keyword_pairs(cfg.get("keywords") or [])
+    for key in set(searched) - {"|".join(p) for p in pairs}:
+        del searched[key]
+    due = [p for p in pairs if now_min - searched.get("|".join(p), 0) >= every]
+    if due:
         after = iso(now - timedelta(days=cfg.get("search_window_days", 3)))
         langs = {r["code"]: r.get("lang", "") for r in cfg["regions"]}
         new_ids = {}
-        for kw in keywords:
-            q, regions = (kw, ["KR"]) if isinstance(kw, str) else (kw["q"], kw.get("regions", ["KR"]))
-            for code in regions:
-                for vid in client.search_ids(q, code, langs.get(code, ""), after):
-                    new_ids.setdefault(vid, set()).add((f"kw:{q}", code))
+        for q, code in due:
+            for vid in client.search_ids(q, code, langs.get(code, ""), after):
+                new_ids.setdefault(vid, set()).add((f"kw:{q}", code))
         items = client.videos([i for i in new_ids if i not in fetched])
         for item in items:
             for source, code in new_ids[item["id"]]:
@@ -139,10 +164,66 @@ def discover(client, cfg, state, now, now_min, log):
             if vid in state["videos"]:
                 for source, code in tags:
                     state["videos"][vid]["sources"][source] = now_min
-        state["last_search_min"] = now_min
-        state["last_keywords"] = keywords
-        log.append(f"keyword search: {len(new_ids)} videos for {len(keywords)} keywords")
+        searched.update({"|".join(p): now_min for p in due})
+        log.append(f"keyword search: {len(new_ids)} videos for {len(due)} of {len(pairs)} keywords")
     return fetched
+
+
+def keyword_pairs(keywords):
+    """Config keywords as (query, region) pairs. A plain string is searched in Korea."""
+    return [(k, "KR") if isinstance(k, str) else (k["q"], code)
+            for k in keywords for code in (["KR"] if isinstance(k, str) else k.get("regions", ["KR"]))]
+
+
+def channel_ref(entry):
+    """'@handle' or channel id from a handle, id or channel URL."""
+    s = urllib.parse.unquote(entry.strip())
+    m = re.search(r"(@[^/?#\s]+)", s) or re.search(r"\b(UC[\w-]{6,})", s)
+    return m.group(1) if m else "@" + s
+
+
+def watch_channels(client, cfg, state, now, now_min, fetched, log):
+    """New uploads of the configured channels, plus each channel's usual view count."""
+    refs = {channel_ref(e): e for e in cfg.get("channels") or []}
+    watch = state.setdefault("watch", {})
+    for ref in set(watch) - set(refs):
+        del watch[ref]
+    since = iso(now - timedelta(days=cfg.get("track_days", 7)))
+    for ref, entry in refs.items():
+        w = watch.setdefault(ref, {"checked": 0})
+        if not w.get("id"):
+            if now_min - w["checked"] < 24 * 60 - 30:
+                continue
+            w["checked"] = now_min
+            info = client.channel_info(ref)
+            if not info:
+                log.append(f"channel not found: {entry}")
+                continue
+            w.update(info)
+        try:
+            uploads = client.uploads(w["id"])
+        except ApiError as e:
+            if e.status not in (400, 404):
+                raise
+            log.append(f"no uploads for channel: {entry}")
+            continue
+        new = [vid for vid, published in uploads if published >= since]
+        for item in client.videos([i for i in new if i not in fetched]):
+            upsert_video(state, item, now_min, f"ch:{w['id']}", None)
+            fetched.add(item["id"])
+        if now_min - w.get("baseT", 0) >= 24 * 60 - 30:
+            # Usual views = median of recent uploads that had at least a week to collect views.
+            views = {"long": [], "short": []}
+            for item in client.videos([vid for vid, published in uploads if published < since]):
+                if "viewCount" in item.get("statistics", {}):
+                    views[length_kind(duration_sec(item["contentDetails"].get("duration")), cfg)].append(
+                        int(item["statistics"]["viewCount"]))
+            w["usual"] = {k: round(statistics.median(x)) if len(x) >= 5 else None for k, x in views.items()}
+            w["baseT"] = now_min
+
+
+def length_kind(dur, cfg):
+    return "short" if dur is not None and dur <= cfg.get("shorts_max_seconds", 180) else "long"
 
 
 def prune(cfg, state, now, now_min):
@@ -165,12 +246,18 @@ def prune(cfg, state, now, now_min):
     if len(state["videos"]) > cap:
         def keep_rank(vid):
             v = state["videos"][vid]
+            if v["channelId"] in watch_ids(state):
+                return (True, float("inf"))
             breakout = (v.get("outlier") or 0) >= 5 and (v.get("subs") or 0) >= 1000 \
                 and not v["channel"].endswith(" - Topic")
             return ("score" not in v or breakout, v.get("score", 0))
         ranked = sorted(state["videos"], key=keep_rank, reverse=True)
         for vid in ranked[cap:]:
             del state["videos"][vid]
+
+
+def watch_ids(state):
+    return {w["id"] for w in state.get("watch", {}).values() if w.get("id")}
 
 
 def refresh_tracked(client, state, fetched, now_min):
@@ -246,6 +333,7 @@ def rate_between(snaps, start_min, end_min):
 
 def compute_metrics(cfg, state, now, now_min):
     w = cfg.get("velocity_window_hours", 6) * 60
+    usual = {w["id"]: w.get("usual", {}) for w in state.get("watch", {}).values() if w.get("id")}
     for v in state["videos"].values():
         snaps = v["snaps"]
         views, likes, comments = snaps[-1][1:]
@@ -258,6 +346,7 @@ def compute_metrics(cfg, state, now, now_min):
         eng = (likes + 2 * comments) / views * 100 if views else 0
         channel = state["channels"].get(v.get("channelId"), {})
         subs, avg = channel.get("subs"), channel.get("avg")
+        base_views = usual.get(v.get("channelId"), {}).get(length_kind(v.get("dur"), cfg))
         base = recent if recent is not None else lifetime
         momentum = min(max(accel, 0.5), 3.0) if accel else 1.0
         eng_factor = 1 + min(eng, 15) / 30
@@ -269,6 +358,7 @@ def compute_metrics(cfg, state, now, now_min):
             "eng": round(eng, 2), "subs": subs,
             "outlier": round(views / subs, 2) if subs else None,
             "vsAvg": round(views / avg, 2) if avg else None,
+            "vsUsual": round(views / base_views, 2) if base_views else None,
             "score": round(score),
         })
 
@@ -285,6 +375,9 @@ def spark(snaps, now_min, hours=48, points=16):
 
 def build_site_data(cfg, state, now, now_min, run_info):
     videos = []
+    kw_regions = {}
+    for q, code in keyword_pairs(cfg.get("keywords") or []):
+        kw_regions.setdefault(q, []).append(code)
     for vid, v in state["videos"].items():
         if v["ageH"] > cfg.get("track_days", 7) * 24:
             continue
@@ -293,15 +386,15 @@ def build_site_data(cfg, state, now, now_min, run_info):
         videos.append({
             "id": vid, "t": v["title"], "ch": v["channel"], "chId": v["channelId"],
             "cat": v["cat"], "pub": v["published"], "dur": v["dur"], "short": bool(is_short),
-            "shortSure": "short" in v, "reg": v["regions"], "src": sources,
-            "kw": [s[3:] for s in sources if s.startswith("kw:")],
+            "shortSure": "short" in v, "reg": v["regions"], "lang": lang_of(v),
+            "kw": [s[3:] for s in sources if s.startswith("kw:") and s[3:] in kw_regions],
             "rank": min(v.get("ranks", {}).values(), default=None),
             "tags": v.get("tags", []),
             "ageH": v["ageH"], "views": v["views"], "likes": v["likes"], "comments": v["comments"],
             "hidden": v.get("statsHidden", False),
             "vphLife": v["vphLife"], "vphNow": v["vphNow"], "accel": v["accel"],
             "eng": v["eng"], "subs": v["subs"], "outlier": v["outlier"], "vsAvg": v["vsAvg"],
-            "score": v["score"],
+            "vsUsual": v["vsUsual"], "score": v["score"],
             "spark": spark(v["snaps"], now_min),
         })
     videos.sort(key=lambda x: x["score"], reverse=True)
@@ -310,7 +403,11 @@ def build_site_data(cfg, state, now, now_min, run_info):
         "generatedAt": iso(now),
         "regions": cfg["regions"],
         "categories": CATEGORY_NAMES,
-        "keywords": [k if isinstance(k, str) else k["q"] for k in cfg.get("keywords", [])],
+        "keywords": list(kw_regions),
+        "kwRegions": kw_regions,
+        "watch": [{"id": w["id"], "t": w["title"], "usual": w.get("usual", {})} if w.get("id")
+                  else {"id": None, "t": ref} for ref, w in state.get("watch", {}).items()],
+        "digest": {k: state.get("digest", {}).get(k) for k in ("day", "items")},
         "configUrl": f"https://github.com/{repo}/edit/main/config.json" if repo else "",
         "run": run_info,
         "videos": videos,
@@ -357,6 +454,7 @@ def main():
     log, status = [], "ok"
     try:
         fetched = discover(client, cfg, state, now, now_min, log)
+        watch_channels(client, cfg, state, now, now_min, fetched, log)
         prune(cfg, state, now, now_min)
         refresh_tracked(client, state, fetched, now_min)
         refresh_channels(client, state, now_min)
@@ -367,6 +465,11 @@ def main():
     # Videos discovered this run but never refreshed (quota stop) may lack fields.
     state["videos"] = {k: v for k, v in state["videos"].items() if v.get("snaps") and v.get("published")}
     compute_metrics(cfg, state, now, now_min)
+
+    owner, _, repo = os.environ.get("GITHUB_REPOSITORY", "").partition("/")
+    digest.run(cfg, state, now, now_min, watch_ids(state), lang_of,
+               None if args.mock else os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"),
+               f"https://{owner.lower()}.github.io/{repo}/" if repo else "", log)
 
     state["quota"][day] = used_today + client.used
     state["quota"] = dict(sorted(state["quota"].items())[-14:])

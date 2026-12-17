@@ -8,7 +8,7 @@ import urllib.request
 API_BASE = "https://www.googleapis.com/youtube/v3/"
 
 # Units charged per call (https://developers.google.com/youtube/v3/determine_quota_cost)
-COST = {"videos": 1, "channels": 1, "search": 100}
+COST = {"videos": 1, "channels": 1, "playlistItems": 1, "search": 100}
 
 
 class QuotaExceeded(Exception):
@@ -103,6 +103,19 @@ class YouTubeClient:
             return None
         except Exception:
             return None
+
+    # {"id", "title"} for a channel id or @handle; None if it does not exist.
+    def channel_info(self, ref):
+        key = "forHandle" if ref.startswith("@") else "id"
+        items = self._get("channels", {"part": "snippet", key: ref}).get("items", [])
+        return {"id": items[0]["id"], "title": items[0]["snippet"]["title"]} if items else None
+
+    # Latest uploads as [(video id, published)]. A channel's uploads playlist is UU + id[2:].
+    def uploads(self, channel_id):
+        data = self._get("playlistItems", {"part": "contentDetails", "playlistId": "UU" + channel_id[2:],
+                                           "maxResults": 50})
+        out = [it["contentDetails"] for it in data.get("items", [])]
+        return [(c["videoId"], c["videoPublishedAt"]) for c in out if c.get("videoPublishedAt")]
 
     def channels(self, ids):
         out = []

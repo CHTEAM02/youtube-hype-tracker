@@ -117,6 +117,17 @@ class MockClient:
         v = self.by_id.get(video_id)
         return v["short"] if v else None
 
+    def channel_info(self, ref):
+        self._charge("channels")
+        cid = "UC" + ref[1:] if ref.startswith("@") else ref
+        return {"id": cid, "title": f"Channel {cid[-3:]}"} if cid in self.channels_pool else None
+
+    def uploads(self, channel_id):
+        self._charge("playlistItems")
+        vids = [v for v in self.pool if v["channelId"] == channel_id and v["published"] <= self.now]
+        vids.sort(key=lambda v: v["published"], reverse=True)
+        return [(v["id"], v["published"].strftime("%Y-%m-%dT%H:%M:%SZ")) for v in vids[:50]]
+
     def channels(self, ids):
         for _ in range(0, len(ids), 50):
             self._charge("channels")

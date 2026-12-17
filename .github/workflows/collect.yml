@@ -44,6 +44,8 @@ jobs:
       - name: Collect
         env:
           YT_API_KEY: ${{ secrets.YT_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}   # optional: daily digest
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [ -z "$YT_API_KEY" ]; then
             echo "::warning::YT_API_KEY secret is not set - running with fake test data"

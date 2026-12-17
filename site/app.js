@@ -9,15 +9,21 @@ const SHELL = `
       <h1>YouTube 하이프 트래커</h1>
       <p class="meta" id="meta">데이터 불러오는 중…</p>
     </div>
-    <a class="btn" id="configLink" target="_blank" rel="noopener" hidden>키워드 설정</a>
+    <a class="btn" id="configLink" target="_blank" rel="noopener" hidden>키워드·채널 설정</a>
   </header>
 
   <nav class="views" id="views" aria-label="보기">
     <button data-v="hype">급상승</button>
-    <button data-v="outlier">구독자 대비 조회수</button>
+    <button data-v="outlier">구독자 대비</button>
+    <button data-v="watch">경쟁 채널</button>
+    <button data-v="insight">분석</button>
+    <button data-v="saved">보관함</button>
   </nav>
 
-  <section class="filters" aria-label="필터">
+  <section class="card digest" id="digest" hidden></section>
+  <section class="card notice" id="watchInfo" hidden></section>
+
+  <section class="filters" id="filters" aria-label="필터">
     <div class="seg" id="formatSeg" role="tablist">
       <button data-v="long" class="on">롱폼</button>
       <button data-v="short">숏폼</button>
@@ -36,12 +42,28 @@ const SHELL = `
         <option value="accel">가속도순</option>
         <option value="outlier">구독자 대비 조회수순</option>
         <option value="vsAvg">채널 평균 대비순</option>
+        <option value="vsUsual">평소 대비순</option>
         <option value="views">조회수순</option>
         <option value="eng">참여율순</option>
         <option value="ageH">최신 업로드순</option>
       </select>
+      <select id="lang" aria-label="언어">
+        <option value="all">모든 언어</option>
+        <option value="ko">한국어</option>
+        <option value="en">영어</option>
+        <option value="ja">일본어</option>
+        <option value="etc">기타·미확인</option>
+      </select>
+      <select id="minEng" aria-label="최소 참여율">
+        <option value="0">참여율 전체</option>
+        <option value="0.3">참여율 0.3% 이상</option>
+        <option value="0.5">참여율 0.5% 이상</option>
+        <option value="1">참여율 1% 이상</option>
+        <option value="2">참여율 2% 이상</option>
+      </select>
       <input id="q" type="search" placeholder="제목·채널·태그 검색" aria-label="검색" />
     </div>
+    <div class="chips" id="chans" aria-label="채널"></div>
     <div class="chips" id="mults" aria-label="구독자 대비 배율"></div>
     <div class="chips" id="sizes" aria-label="채널 크기"></div>
     <div class="chips" id="minViews" aria-label="최소 조회수"></div>
@@ -52,12 +74,15 @@ const SHELL = `
 
   <section class="kpis" id="kpis"></section>
 
-  <section class="card chart">
+  <section class="card chart" id="chartCard">
     <h2 id="chartTitle"></h2>
     <div id="catChart"></div>
   </section>
 
-  <section>
+  <section id="insight" hidden></section>
+  <section id="saved" hidden></section>
+
+  <section id="listWrap">
     <ol class="list" id="list"></ol>
     <button class="btn more" id="more" hidden>더 보기</button>
     <p class="empty" id="empty" hidden>조건에 맞는 영상이 없습니다. 필터를 넓혀 보세요.</p>
@@ -68,7 +93,9 @@ const SHELL = `
       <b>가속도</b>: 직전 6시간 대비 최근 6시간 속도 배율 (1 이상이면 빨라지는 중) ·
       <b>구독자 대비</b>: 조회수 ÷ 채널 구독자 수 (높을수록 채널 체급을 넘어선 영상. 구독자 1천 명 미만 채널과 자동 생성 음원 채널(“- Topic”)은 배율이 부풀려져 전용 탭에서 제외) ·
       <b>채널 평균 대비</b>: 조회수 ÷ 그 채널의 영상당 평균 조회수 (높을수록 그 채널에서도 이례적인 영상, 영상 5개 미만 채널은 표시 안 함) ·
+      <b>평소 대비</b>: 조회수 ÷ 그 채널의 올린 지 7일 넘은 최근 영상들의 중앙값 (경쟁 채널만) ·
       <b>하이프 지수</b>: 현재 속도 × √가속도 × 참여율 보정.</p>
+    <p>언어는 제목의 문자를 먼저 보고, 알 수 없으면 업로더가 설정한 언어를 씁니다. 로마자로 쓴 다른 언어 제목은 영어로 잡힐 수 있습니다.</p>
     <p>숏폼 판별은 youtube.com/shorts 주소 확인 결과이며, 확인 전에는 “추정”으로 표시합니다. 데이터: YouTube Data API v3.</p>
   </footer>
 </div>
@@ -81,6 +108,7 @@ const S = Object.assign({
   format: "long", region: "KR", period: "168", sort: "score", q: "",
   cat: null, kw: null, signal: null,
   view: "hype", mult: 5, size: "all", minViews: 10000,
+  lang: "all", minEng: "0", chan: null,
 }, JSON.parse(localStorage.getItem("hype-filters") || "{}"));
 let DATA = null;
 let shown = PAGE;
@@ -131,10 +159,19 @@ function save() {
 
 // ------------------------------------------------------------------ filtering
 
+const watched = (v) => DATA.watch.some((w) => w.id === v.chId);
+
+function matchesLang(v) {
+  if (S.lang === "all") return true;
+  return S.lang === "etc" ? !["ko", "en", "ja"].includes(v.lang) : v.lang === S.lang;
+}
+
 function basePool() {
-  // Region + format + period: the population the signal thresholds are computed on.
+  // The population the signal thresholds are computed on. Watched channels ignore the region:
+  // their uploads are tracked directly, whether or not they reach a regional chart.
   return DATA.videos.filter((v) =>
-    (S.region === "all" || v.reg.includes(S.region)) &&
+    (S.view === "watch" ? watched(v) : S.region === "all" || v.reg.includes(S.region)) &&
+    matchesLang(v) && (+S.minEng === 0 || (!v.hidden && v.eng >= +S.minEng)) &&
     (S.format === "all" || (S.format === "short") === v.short) &&
     v.ageH <= +S.period);
 }
@@ -178,6 +215,7 @@ function matchesText(v, q) {
 function apply(pool, t, { skipCat = false } = {}) {
   return pool.filter((v) =>
     (skipCat || !S.cat || v.cat === S.cat) &&
+    (!S.chan || v.chId === S.chan) &&
     (!S.kw || v.kw.includes(S.kw) || matchesText(v, S.kw)) &&
     (!S.q || matchesText(v, S.q)) &&
     (!S.signal || SIGNALS[S.signal].test(v, t)));
@@ -210,7 +248,7 @@ function renderChips(pool, t) {
       chip(s.label, S.signal === k, () => { S.signal = S.signal === k ? null : k; update(); },
         pool.filter((v) => s.test(v, t)).length)));
 
-  const kws = DATA.keywords;
+  const kws = S.view === "watch" ? [] : regionKeywords();
   $("keywords").replaceChildren(...(kws.length
     ? [h("span", { class: "chip-label" }, "키워드"),
       ...kws.map((k) => chip(k, S.kw === k, () => { S.kw = S.kw === k ? null : k; update(); }))]
@@ -224,9 +262,31 @@ function renderChips(pool, t) {
     ...cats.map(([c, n]) => chip(catName(c), S.cat === c, () => { S.cat = S.cat === c ? null : c; update(); }, n)));
 }
 
+function regionKeywords() {
+  return DATA.keywords.filter((k) => S.region === "all" || DATA.kwRegions[k].includes(S.region));
+}
+
+function renderChannelChips(raw) {
+  const on = S.view === "watch";
+  const known = DATA.watch.filter((w) => w.id);
+  $("chans").replaceChildren(...(on && known.length ? [h("span", { class: "chip-label" }, "채널"),
+    ...known.map((w) => chip(w.t, S.chan === w.id, () => { S.chan = S.chan === w.id ? null : w.id; update(); },
+      raw.filter((v) => v.chId === w.id).length))] : []));
+  const missing = DATA.watch.filter((w) => !w.id);
+  const info = $("watchInfo");
+  info.hidden = !on || (known.length > 0 && !missing.length);
+  if (info.hidden) return;
+  info.replaceChildren(
+    ...(known.length ? [] : [h("h2", {}, "등록된 경쟁 채널이 없습니다"),
+      h("p", {}, "config.json의 channels에 채널 주소나 @핸들을 넣으면 새 영상을 자동으로 추적하고, 그 채널의 평소보다 몇 배 나왔는지 보여줍니다."),
+      h("pre", {}, '"channels": ["@채널핸들", "https://www.youtube.com/@다른채널"]')]),
+    missing.length ? h("p", {}, "찾지 못했거나 아직 확인 전인 채널: " + missing.map((w) => w.t).join(", ")) : "",
+    DATA.configUrl ? h("a", { class: "btn", href: DATA.configUrl, target: "_blank", rel: "noopener" }, "채널 설정 열기") : "");
+}
+
 // Filters of the "구독자 대비" view. Each count shows what picking that chip would give.
 function renderOutlierChips(raw) {
-  const on = S.view === "outlier";
+  const on = S.view === "outlier" || S.view === "insight";
   const group = (id, label, chips) =>
     $(id).replaceChildren(...(on ? [h("span", { class: "chip-label" }, label), ...chips()] : []));
   const n = (mult, size, min) =>
@@ -238,6 +298,15 @@ function renderOutlierChips(raw) {
   group("minViews", "조회수", () => MIN_VIEWS.map((m) =>
     chip(m ? fmt(m).replace(".0", "") + " 이상" : "제한 없음", S.minViews === m, () => { S.minViews = m; update(); },
       n(S.mult, S.size, m))));
+}
+
+function renderWatchKpis(list) {
+  const best = list.filter((v) => v.vsUsual != null).sort((a, b) => b.vsUsual - a.vsUsual)[0];
+  $("kpis").replaceChildren(
+    kpi("새 영상", list.length + "개", `채널 ${new Set(list.map((v) => v.chId)).size}곳`),
+    kpi("평소의 2배 이상", list.filter((v) => v.vsUsual >= 2).length + "개", "그 채널에서 유난히 잘 된 영상"),
+    kpi("가장 크게 터진 영상", best ? times(best.vsUsual) : "–", best ? `${best.ch} · ${best.t}` : ""),
+  );
 }
 
 function renderOutlierKpis(list) {
@@ -360,18 +429,26 @@ function badges(v, t) {
   out.push(h("span", { class: "badge" }, catName(v.cat)));
   for (const k of v.kw) out.push(h("span", { class: "badge" }, "#" + k));
   if (v.short) out.push(h("span", { class: "badge" }, v.shortSure ? "숏폼" : "숏폼(추정)"));
-  out.push(h("span", { class: "badge" }, v.reg.join("·")));
+  if (v.reg.length) out.push(h("span", { class: "badge" }, v.reg.join("·")));
   return out;
 }
 
-function item(v, i, t) {
-  const url = (v.short ? "https://www.youtube.com/shorts/" : "https://www.youtube.com/watch?v=") + encodeURIComponent(v.id);
+function videoUrl(v) {
+  return (v.short ? "https://www.youtube.com/shorts/" : "https://www.youtube.com/watch?v=") + encodeURIComponent(v.id);
+}
+
+function thumb(v) {
   const img = h("img", { class: "thumb", loading: "lazy", alt: "", src: `https://i.ytimg.com/vi/${encodeURIComponent(v.id)}/mqdefault.jpg` });
   img.addEventListener("error", () => img.removeAttribute("src"), { once: true });
+  return h("a", { class: "thumb-link", href: videoUrl(v), target: "_blank", rel: "noopener", tabindex: "-1", "aria-hidden": "true" }, img);
+}
+
+function item(v, i, t) {
+  const url = videoUrl(v);
   const stat = (l, val) => h("span", {}, l + " ", h("b", {}, val));
   return h("li", { class: "item" },
     h("div", { class: "rank" }, i + 1),
-    h("a", { class: "thumb-link", href: url, target: "_blank", rel: "noopener" }, img),
+    thumb(v),
     h("div", { class: "body" },
       h("a", { class: "title", href: url, target: "_blank", rel: "noopener", title: v.t }, v.t),
       h("div", { class: "sub-line" },
@@ -383,11 +460,14 @@ function item(v, i, t) {
         stat("조회수", fmt(v.views)),
         stat("현재 속도", fmt(speed(v)) + "/시간" + (v.vphNow == null ? "*" : "")),
         stat("가속도", v.accel == null ? "–" : "×" + v.accel.toFixed(2)),
-        S.view === "hype" ? stat("구독자 대비", times(v.outlier)) : null,
+        S.view !== "outlier" ? stat("구독자 대비", times(v.outlier)) : null,
         stat("채널 평균 대비", times(v.vsAvg)),
+        v.vsUsual != null && S.view !== "watch" ? stat("평소 대비", times(v.vsUsual)) : null,
         stat("참여율", v.hidden ? "비공개" : v.eng.toFixed(1) + "%"))),
     h("div", { class: "spark-box" },
-      S.view === "outlier"
+      saveButton(v),
+      S.view === "watch" ? h("div", { class: "score" }, "평소 대비 ", h("b", {}, times(v.vsUsual)))
+        : S.view === "outlier"
         ? h("div", { class: "score" }, "구독자 대비 ", h("b", {}, times(v.outlier)))
         : h("div", { class: "score" }, "하이프 ", h("b", {}, fmt(v.score))),
       sparkline(v)));
@@ -409,7 +489,20 @@ function update(resetPaging = true) {
     b.classList.toggle("on", b.dataset.v === S.view);
     b.setAttribute("aria-pressed", String(b.dataset.v === S.view));
   }
+  const saved = S.view === "saved", insight = S.view === "insight", watch = S.view === "watch";
+  $("filters").hidden = $("kpis").hidden = saved;
+  $("chartCard").hidden = $("listWrap").hidden = saved || insight;
+  if (watch) $("chartCard").hidden = true;
+  if (insight) $("kpis").hidden = true;
+  $("saved").hidden = !saved;
+  $("insight").hidden = !insight;
+  $("region").hidden = watch;
+  $("sort").hidden = $("q").hidden = insight;
+  $("sort").querySelector("[value=vsUsual]").hidden = !watch;
   $("sort").value = S.sort;
+  renderDigest();
+  renderSavedCount();
+  if (S.kw && !regionKeywords().includes(S.kw)) S.kw = null;
   const raw = basePool();
   const t = {
     fast: percentile(raw.map(speed), 0.8),
@@ -418,12 +511,227 @@ function update(resetPaging = true) {
   };
   const pool = S.view === "outlier" ? raw.filter((v) => eligible(v) && isHit(v)) : raw;
   const list = apply(pool, t);
+  renderChannelChips(raw);
   renderOutlierChips(raw);
+  if (saved) return renderSaved();
+  if (insight) {
+    for (const id of ["signals", "keywords", "cats"]) $(id).replaceChildren();
+    return renderInsight(raw);
+  }
   renderChips(pool, t);
-  if (S.view === "outlier") renderOutlierKpis(list); else renderKpis(list, t);
+  if (S.view === "outlier") renderOutlierKpis(list); else if (watch) renderWatchKpis(list); else renderKpis(list, t);
   renderCatChart(pool, t, raw);
   renderList(list, t);
 }
+
+function setView(view, extra = {}) {
+  const sort = { outlier: "outlier", watch: "vsUsual" }[view] || "score";
+  Object.assign(S, { view, sort, cat: null, kw: null, signal: null, chan: null, q: "" }, extra);
+  // Title patterns only make sense within one language.
+  if (view === "insight" && S.lang === "all") S.lang = DATA.regions.find((r) => r.code === S.region)?.lang || "all";
+  $("q").value = S.q; $("region").value = S.region; $("lang").value = S.lang; $("period").value = S.period;
+  update();
+}
+
+// ------------------------------------------------------------------ daily picks
+
+function renderDigest() {
+  const d = DATA.digest, box = $("digest");
+  box.hidden = S.view !== "hype" || !d?.items?.length;
+  if (box.hidden) return;
+  box.replaceChildren(
+    h("h2", {}, "오늘의 추천 ", h("span", { class: "sub" }, `${d.day} 아침 기준, 새로 터진 영상`)),
+    h("ol", {}, d.items.map((p) => h("li", {},
+      h("a", { class: "title", href: videoUrl(p), target: "_blank", rel: "noopener" }, p.t),
+      h("div", { class: "sub-line" }, `${p.ch} · 조회수 ${fmt(p.views)} · ${p.why}`)))));
+}
+
+// ------------------------------------------------------------------ saved ideas (this browser only)
+
+const SAVED_KEY = "hype-saved";
+const USES = ["미분류", "소재 참고", "제목 참고", "썸네일 참고", "형식 참고"];
+let savedList = JSON.parse(localStorage.getItem(SAVED_KEY) || "[]");
+
+function storeSaved() {
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(savedList));
+  } catch (e) {
+    alert("보관함에 저장하지 못했습니다. 브라우저 저장 공간이나 설정을 확인해 주세요.");
+  }
+}
+
+// Other tabs may have changed the list: re-read it before every edit so nothing is lost.
+function editSaved(fn) {
+  savedList = JSON.parse(localStorage.getItem(SAVED_KEY) || "[]");
+  fn();
+  storeSaved();
+  renderSavedCount();
+}
+
+function renderSavedCount() {
+  $("views").querySelector("[data-v=saved]").textContent = "보관함" + (savedList.length ? ` ${savedList.length}` : "");
+}
+
+function saveButton(v) {
+  const btn = h("button", { class: "save" });
+  const paint = () => {
+    const on = savedList.some((s) => s.id === v.id);
+    btn.textContent = on ? "저장됨" : "저장";
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  };
+  btn.onclick = () => {
+    const old = savedList.find((s) => s.id === v.id);
+    if (old?.memo && !confirm("메모가 있는 영상입니다. 보관함에서 뺄까요?")) return;
+    editSaved(() => {
+      if (old) savedList = savedList.filter((s) => s.id !== v.id);
+      else savedList.unshift({
+        id: v.id, t: v.t, ch: v.ch, short: v.short, at: Date.now(), use: USES[0], memo: "",
+        stats: { views: v.views, subs: v.subs, outlier: v.outlier, eng: v.hidden ? null : v.eng },
+      });
+    });
+    paint();
+  };
+  paint();
+  return btn;
+}
+
+function renderSaved() {
+  // YouTube's API policy: statistics may not be kept for more than 30 days without a refresh.
+  const old = (s) => s.stats && Date.now() - s.at > 30 * 864e5;
+  if (savedList.some(old)) editSaved(() => savedList.forEach((s) => { if (old(s)) s.stats = null; }));
+  const edit = (id, patch) => editSaved(() => Object.assign(savedList.find((s) => s.id === id) || {}, patch));
+  $("saved").replaceChildren(
+    h("div", { class: "saved-head" },
+      h("p", { class: "sub-line" }, "이 브라우저에만 저장됩니다. 다른 기기와는 연동되지 않으니 중요한 목록은 파일로 내려받아 두세요."),
+      savedList.length ? h("button", { class: "btn", onclick: exportSaved }, "엑셀용 CSV 내려받기") : null),
+    savedList.length ? h("ol", { class: "list" }, savedList.map((s) => h("li", { class: "item saved-item" },
+      thumb(s),
+      h("div", { class: "body" },
+        h("a", { class: "title", href: videoUrl(s), target: "_blank", rel: "noopener" }, s.t),
+        h("div", { class: "sub-line" }, `${s.ch} · ${new Date(s.at).toLocaleDateString("ko-KR")} 저장`,
+          s.stats ? ` · 저장 당시 조회수 ${fmt(s.stats.views)} · 구독자 대비 ${times(s.stats.outlier)}` : ""),
+        h("div", { class: "memo-row" },
+          h("select", { "aria-label": "용도", onchange: (e) => edit(s.id, { use: e.target.value }) },
+            USES.map((u) => h("option", { value: u, selected: u === s.use }, u))),
+          memoInput(s, edit),
+          h("button", { class: "btn", onclick: () => {
+            if (s.memo && !confirm("메모까지 함께 지워집니다. 뺄까요?")) return;
+            editSaved(() => { savedList = savedList.filter((x) => x.id !== s.id); });
+            renderSaved();
+          } }, "빼기"))))))
+      : h("p", { class: "empty" }, "아직 저장한 영상이 없습니다. 목록에서 “저장”을 누르면 여기에 모입니다."));
+}
+
+function memoInput(s, edit) {
+  const el = h("input", { type: "text", class: "memo", maxlength: "500", placeholder: "메모 (예: 첫 3초 질문으로 시작)", "aria-label": "메모",
+    oninput: (e) => { s.memo = e.target.value; edit(s.id, { memo: e.target.value }); } });
+  el.value = s.memo;
+  return el;
+}
+
+function exportSaved() {
+  // A leading = + - @ would be run as a formula by Excel.
+  const cell = (x) => `"${String(x ?? "").replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""')}"`;
+  const rows = [["저장일", "용도", "메모", "제목", "채널", "형식", "저장 당시 조회수", "구독자", "구독자 대비", "참여율(%)", "주소"],
+    ...savedList.map((s) => [new Date(s.at).toLocaleDateString("sv-SE"), s.use, s.memo, s.t, s.ch, s.short ? "숏폼" : "롱폼",
+      s.stats?.views, s.stats?.subs, s.stats?.outlier, s.stats?.eng, videoUrl(s)])];
+  const url = URL.createObjectURL(new Blob(["\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  h("a", { href: url, download: `보관함_${new Date().toLocaleDateString("sv-SE")}.csv` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ------------------------------------------------------------------ analysis
+
+const PATTERNS = [
+  ["숫자가 들어감", /\d/],
+  ["질문형 (물음표)", /[?？]/],
+  ["이유·왜", /이유|왜\s|\bwhy\b|\breason/i],
+  ["순위 (TOP, 랭킹)", /top\s?\d+|랭킹|순위|\branking/i],
+  ["방법·꿀팁", /방법|꿀팁|하는\s?법|활용법|\bhow to\b|\btips?\b|\bhacks?\b/i],
+  ["결말·최후·반전", /결말|최후|반전|정체|\bending\b|\btwist\b/i],
+  ["최초·역대급·레전드", /최초|역대|레전드|\bfirst\b|\bever\b|\blegend/i],
+  ["비교·대결 (vs)", /\bvs\b|대결|비교/i],
+  ["따옴표 인용", /["“”'‘’「『].{2,}["“”'‘’」』]/],
+  ["웃음 (ㅋㅋ, 😂)", /ㅋㅋ|ㅎㅎ|😂|🤣|\blol\b/i],
+  ["말줄임·여운 (…)", /\.{2,}|…/],
+  ["이모지", /\p{Extended_Pictographic}/u],
+  ["짧은 제목 (20자 이하)", (t) => [...t].length <= 20],
+];
+const STOP = new Set(("the and for you with this that from are was her his she him they what when how why who not but your have has just into out all " +
+  "is in to of on my it me we be do at so if no up an as by or go shorts short video official new feat ft 쇼츠 영상 하는 있는 없는 한다 하면 그리고 이제 진짜 너무 정말 바로 다시 위한 대한 되는 했다 합니다 있다 이런 그런 어떤 모든").split(" "));
+const bare = (t) => t.replace(/#\S+/g, " ").replace(/\s+/g, " ").trim();
+
+function renderInsight(raw) {
+  const pool = raw.filter(eligible);
+  const base = pool.filter(isHit).length / (pool.length || 1);
+  const pct = (x) => Math.round(x * 100) + "%";
+
+  const rows = PATTERNS.map(([label, p]) => {
+    const all = pool.filter((v) => typeof p === "function" ? p(bare(v.t)) : p.test(bare(v.t)));
+    const hits = all.filter(isHit).sort((a, b) => b.outlier - a.outlier);
+    return { label, n: all.length, hits, rate: hits.length / (all.length || 1) };
+  }).filter((r) => r.n >= 10).sort((a, b) => b.rate - a.rate);
+  const max = Math.max(base, ...rows.map((r) => r.rate)) || 1;
+
+  // Count each word once per channel, so one prolific channel cannot make a word look popular.
+  const words = new Map();
+  for (const v of pool) {
+    for (const w of new Set(bare(v.t).toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [])) {
+      if (STOP.has(w) || /^\d+$/.test(w)) continue;
+      const e = words.get(w) || words.set(w, { all: new Set(), hit: new Set() }).get(w);
+      e.all.add(v.chId);
+      if (isHit(v)) e.hit.add(v.chId);
+    }
+  }
+  const top = [...words].filter(([, e]) => e.hit.size >= 3 && e.hit.size / e.all.size > base)
+    .sort((a, b) => b[1].hit.size - a[1].hit.size || b[1].hit.size / b[1].all.size - a[1].hit.size / a[1].all.size).slice(0, 24);
+
+  $("insight").replaceChildren(
+    h("section", { class: "card chart" },
+      h("h2", {}, "잘 터진 제목의 형식 ", h("span", { class: "sub" },
+        `그 형식의 영상 중 구독자 대비 ${S.mult}배 이상이 된 비율 · 전체 평균 ${pct(base)} (${pool.length}개 기준)`)),
+      rows.length ? rows.map((r) => h("div", { class: "pattern" },
+        h("div", { class: "bar-row static" },
+          h("div", { class: "bar-name" }, r.label),
+          h("div", { class: "bar-track" }, h("div", { class: "bar-fill" + (r.rate > base ? "" : " low"), style: `width:${(r.rate / max) * 100}%` })),
+          h("div", { class: "bar-val" }, `${pct(r.rate)} (${r.hits.length}/${r.n})`)),
+        r.hits[0] ? h("a", { class: "example", href: videoUrl(r.hits[0]), target: "_blank", rel: "noopener" }, "예: " + r.hits[0].t) : null))
+        : h("p", { class: "empty" }, "비교할 영상이 부족합니다. 지역이나 기간을 넓혀 보세요."),
+      h("p", { class: "sub-line" }, "함께 나타난 경향일 뿐, 그 형식 때문에 터졌다는 뜻은 아닙니다. 영상 수가 적은 항목은 참고만 하세요.")),
+    h("section", { class: "card chart" },
+      h("h2", {}, "잘 터진 제목에 자주 나온 단어 ", h("span", { class: "sub" }, "숫자는 잘 터진 채널 수 / 그 단어를 쓴 채널 수 · 누르면 영상 보기")),
+      top.length ? h("div", { class: "chips" }, top.map(([w, e]) =>
+        chip(w, false, () => setView("outlier", { q: w }), `${e.hit.size}/${e.all.size}`)))
+        : h("p", { class: "empty" }, "채널 3곳 이상에서 겹친 단어가 없습니다.")),
+    keywordReport());
+}
+
+function keywordReport() {
+  const rows = DATA.keywords.flatMap((k) => DATA.kwRegions[k].map((code) => {
+    const lang = DATA.regions.find((r) => r.code === code)?.lang;
+    const all = DATA.videos.filter((v) => v.kw.includes(k) && v.reg.includes(code));
+    const own = all.filter((v) => v.lang === lang);
+    const hits = own.filter((v) => ratioOk(v) && v.views >= 10000 && v.outlier >= 5);
+    const eng = own.filter((v) => !v.hidden).map((v) => v.eng);
+    return { k, code, n: all.length, own: own.length, hits: hits.length, rate: hits.length / (all.length || 1),
+      eng: eng.length ? percentile(eng, 0.5) : null };
+  })).sort((a, b) => b.rate - a.rate);
+  const verdict = (r) => r.n < 20 ? "자료 부족" : r.own / r.n < 0.5 ? "외국어 많음" : r.rate >= 0.15 ? "좋음" : r.rate >= 0.05 ? "보통" : "약함";
+  return h("section", { class: "card chart" },
+    h("h2", {}, "키워드 성적표 ", h("span", { class: "sub" }, "최근 7일에 찾은 영상 전체 기준 (위 필터와 무관) · 키워드를 누르면 영상 보기")),
+    rows.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["키워드", "평가", "5배 이상", "지역", "찾은 영상", "현지 언어", "중간 참여율"].map((x) => h("th", { scope: "col" }, x)))),
+      h("tbody", {}, rows.map((r) => h("tr", {},
+        h("td", {}, h("button", { class: "link", onclick: () =>
+          setView("outlier", { kw: r.k, region: r.code, format: "all", lang: "all", minEng: "0", period: "168", size: "all", minViews: 10000, mult: 5 }) }, r.k)),
+        h("td", {}, verdict(r)), h("td", {}, `${r.hits} (${pct100(r.rate)})`),
+        h("td", {}, r.code), h("td", {}, r.n), h("td", {}, r.n ? pct100(r.own / r.n) : "–"),
+        h("td", {}, r.eng == null ? "–" : r.eng.toFixed(1) + "%"))))))
+      : h("p", { class: "empty" }, "등록된 키워드가 없습니다."),
+    h("p", { class: "sub-line" }, "“5배 이상”은 현지 언어 영상 중 구독자 1천 명 이상 채널, 조회수 1만 회 이상만 셉니다. 15% 이상이면 좋음, 5% 이상이면 보통입니다."));
+}
+const pct100 = (x) => Math.round(x * 100) + "%";
 
 // ------------------------------------------------------------------ tooltip
 
@@ -470,7 +778,13 @@ async function boot() {
   const reg = $("region");
   reg.replaceChildren(h("option", { value: "all" }, "모든 지역"),
     ...DATA.regions.map((r) => h("option", { value: r.code }, `${r.name} (${r.code})`)));
-  if (S.kw && !DATA.keywords.includes(S.kw)) S.kw = null;
+  // data.json may be older than this script for a minute while a new version is deployed.
+  DATA.kwRegions ||= Object.fromEntries(DATA.keywords.map((k) => [k, DATA.regions.map((r) => r.code)]));
+  DATA.watch ||= [];
+  for (const [id, key] of [["lang", "lang"], ["minEng", "minEng"]]) {
+    $(id).value = S[key];
+    $(id).onchange = (e) => { S[key] = e.target.value; update(); };
+  }
   reg.value = S.region; $("period").value = S.period; $("sort").value = S.sort; $("q").value = S.q;
   reg.onchange = () => { S.region = reg.value; update(); };
   $("period").onchange = (e) => { S.period = e.target.value; update(); };
@@ -478,13 +792,12 @@ async function boot() {
   let timer;
   $("q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { S.q = e.target.value.trim(); update(); }, 150); };
   for (const b of $("formatSeg").children) b.onclick = () => { S.format = b.dataset.v; update(); };
-  for (const b of $("views").children) b.onclick = () => {
-    if (S.view === b.dataset.v) return;
-    S.view = b.dataset.v;
-    S.sort = S.view === "outlier" ? "outlier" : "score";
-    if (S.view === "outlier" && S.signal === "outlier") S.signal = null;
-    update();
-  };
+  for (const b of $("views").children) b.onclick = () => { if (S.view !== b.dataset.v) setView(b.dataset.v); };
+  window.addEventListener("storage", (e) => {
+    if (e.key !== SAVED_KEY) return;
+    savedList = JSON.parse(e.newValue || "[]");
+    update(false);
+  });
   $("more").onclick = () => { shown += PAGE; update(false); };
   renderMeta();
   update();

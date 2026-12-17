@@ -16,6 +16,9 @@
     { "q": "budget meals", "regions": ["US"] },
     { "q": "healthy habits", "regions": ["US"] }
   ],
+  "channels": [],
+  "digest": { "KR": 3, "US": 2 },
+
   "search_every_hours": 24,
   "search_window_days": 3,
 

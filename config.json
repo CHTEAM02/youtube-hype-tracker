@@ -16,7 +16,16 @@
     { "q": "budget meals", "regions": ["US"] },
     { "q": "healthy habits", "regions": ["US"] }
   ],
-  "channels": [],
+  "channels": [
+    "https://www.youtube.com/channel/UCeHdxa3qh8p77LiMdTeLR9Q",
+    "https://www.youtube.com/channel/UClEuIwxe7l3dMtxcc4pGGvg",
+    "https://www.youtube.com/channel/UCLBzpSfXjb4Yru88Ec6LKOA",
+    "https://www.youtube.com/channel/UCLeJ-VZDPKh3UjfhrrkmcNw",
+    "https://www.youtube.com/channel/UCR7zMAaars6atni2glJs7dw",
+    "https://www.youtube.com/channel/UC9Pb0_gPzG_IHImb2xwvAxQ",
+    "https://www.youtube.com/channel/UCXIAw7Upoy8uETF6gL0Y2bw",
+    "https://www.youtube.com/channel/UC36NmLtvqoy7DuvO0KGjJ6w"
+  ],
   "digest": { "KR": 3, "US": 2 },
 
   "search_every_hours": 24,

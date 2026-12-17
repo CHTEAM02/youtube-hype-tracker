@@ -159,10 +159,16 @@ def prune(cfg, state, now, now_min):
         # Keep the newest snapshot at least; drop the rest beyond the window.
         v["snaps"] = [s for s in v["snaps"] if s[0] >= now_min - keep_min] or v["snaps"][-1:]
         v["sources"] = {k: t for k, t in v["sources"].items() if t >= now_min - track_days * 1440}
-    # Cap: drop the slowest videos if we track too many.
-    cap = cfg.get("max_tracked", 4000)
+    # Cap: drop the slowest videos if we track too many. Videos without a score yet (just
+    # discovered) and small-channel breakouts go last: ranking by speed alone loses both.
+    cap = cfg.get("max_tracked", 6000)
     if len(state["videos"]) > cap:
-        ranked = sorted(state["videos"], key=lambda i: state["videos"][i].get("score", 0), reverse=True)
+        def keep_rank(vid):
+            v = state["videos"][vid]
+            breakout = (v.get("outlier") or 0) >= 5 and (v.get("subs") or 0) >= 1000 \
+                and not v["channel"].endswith(" - Topic")
+            return ("score" not in v or breakout, v.get("score", 0))
+        ranked = sorted(state["videos"], key=keep_rank, reverse=True)
         for vid in ranked[cap:]:
             del state["videos"][vid]
 
@@ -211,10 +217,13 @@ def detect_shorts(client, cfg, state):
 def refresh_channels(client, state, now_min):
     ch = state["channels"]
     want = {v["channelId"] for v in state["videos"].values() if v.get("channelId")}
-    stale = [c for c in want if now_min - ch.get(c, {}).get("t", 0) > 3 * 1440]
+    stale = [c for c in want if now_min - ch.get(c, {}).get("t", 0) > 3 * 1440 or "avg" not in ch[c]]
     for item in client.channels(stale):
         subs = item.get("statistics", {})
+        count = int(subs.get("videoCount", 0))
         ch[item["id"]] = {"subs": None if subs.get("hiddenSubscriberCount") else int(subs.get("subscriberCount", 0)),
+                          # Lifetime views per video; meaningless for channels with only a few videos.
+                          "avg": round(int(subs.get("viewCount", 0)) / count) if count >= 5 else None,
                           "t": now_min}
     for c in list(ch):
         if c not in want:
@@ -247,7 +256,8 @@ def compute_metrics(cfg, state, now, now_min):
         # Not enough of a gap between the two windows → no acceleration yet.
         accel = (recent / prev) if (recent is not None and prev) else None
         eng = (likes + 2 * comments) / views * 100 if views else 0
-        subs = state["channels"].get(v.get("channelId"), {}).get("subs")
+        channel = state["channels"].get(v.get("channelId"), {})
+        subs, avg = channel.get("subs"), channel.get("avg")
         base = recent if recent is not None else lifetime
         momentum = min(max(accel, 0.5), 3.0) if accel else 1.0
         eng_factor = 1 + min(eng, 15) / 30
@@ -258,6 +268,7 @@ def compute_metrics(cfg, state, now, now_min):
             "accel": None if accel is None else round(accel, 2),
             "eng": round(eng, 2), "subs": subs,
             "outlier": round(views / subs, 2) if subs else None,
+            "vsAvg": round(views / avg, 2) if avg else None,
             "score": round(score),
         })
 
@@ -289,7 +300,8 @@ def build_site_data(cfg, state, now, now_min, run_info):
             "ageH": v["ageH"], "views": v["views"], "likes": v["likes"], "comments": v["comments"],
             "hidden": v.get("statsHidden", False),
             "vphLife": v["vphLife"], "vphNow": v["vphNow"], "accel": v["accel"],
-            "eng": v["eng"], "subs": v["subs"], "outlier": v["outlier"], "score": v["score"],
+            "eng": v["eng"], "subs": v["subs"], "outlier": v["outlier"], "vsAvg": v["vsAvg"],
+            "score": v["score"],
             "spark": spark(v["snaps"], now_min),
         })
     videos.sort(key=lambda x: x["score"], reverse=True)

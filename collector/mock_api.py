@@ -120,5 +120,6 @@ class MockClient:
     def channels(self, ids):
         for _ in range(0, len(ids), 50):
             self._charge("channels")
-        return [{"id": c, "statistics": {"subscriberCount": str(self.channels_pool[c])}}
+        return [{"id": c, "statistics": {"subscriberCount": str(self.channels_pool[c]),
+                                         "viewCount": str(self.channels_pool[c] * 60), "videoCount": "200"}}
                 for c in ids if c in self.channels_pool]

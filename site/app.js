@@ -31,11 +31,6 @@ const SHELL = `
     </div>
     <div class="row">
       <select id="region" aria-label="지역"></select>
-      <select id="period" aria-label="업로드 기간">
-        <option value="24">최근 24시간 업로드</option>
-        <option value="72">최근 3일 업로드</option>
-        <option value="168" selected>최근 7일 업로드</option>
-      </select>
       <select id="sort" aria-label="정렬">
         <option value="score">하이프 지수순</option>
         <option value="vphNow">현재 속도순 (시간당 조회수)</option>
@@ -63,11 +58,12 @@ const SHELL = `
       </select>
       <input id="q" type="search" placeholder="제목·채널·태그 검색" aria-label="검색" />
     </div>
+    <div class="chips" id="periods" aria-label="업로드 기간"></div>
+    <div class="chips" id="minViews" aria-label="최소 조회수"></div>
     <div class="chips" id="ai" aria-label="AI 사용 표기"></div>
     <div class="chips" id="chans" aria-label="채널"></div>
     <div class="chips" id="mults" aria-label="구독자 대비 배율"></div>
     <div class="chips" id="sizes" aria-label="채널 크기"></div>
-    <div class="chips" id="minViews" aria-label="최소 조회수"></div>
     <div class="chips" id="signals" aria-label="신호"></div>
     <div class="chips" id="keywords" aria-label="키워드"></div>
     <div class="chips" id="cats" aria-label="카테고리"></div>
@@ -109,7 +105,7 @@ const PAGE = 40;
 const S = Object.assign({
   format: "long", region: "KR", period: "168", sort: "score", q: "",
   cat: null, kw: null, signal: null,
-  view: "hype", mult: 5, size: "all", minViews: 10000,
+  view: "hype", mult: 5, size: "all", minViews: 10000, minAll: 0,
   lang: "all", minEng: "0", chan: null, ai: "all",
 }, JSON.parse(localStorage.getItem("hype-filters") || "{}"));
 let DATA = null;
@@ -171,12 +167,12 @@ function matchesLang(v) {
 const AI_FILTERS = { all: "전체", yes: "AI 사용 표기", no: "표기 없음" };
 const matchesAi = (v, k) => k === "all" || (k === "yes") === !!v.ai;
 
-function basePool(ai = S.ai) {
+function basePool() {
   // The population the signal thresholds are computed on. Watched channels ignore the region:
   // their uploads are tracked directly, whether or not they reach a regional chart.
   return DATA.videos.filter((v) =>
     (S.view === "watch" ? watched(v) : S.region === "all" || v.reg.includes(S.region)) &&
-    matchesLang(v) && matchesAi(v, ai) && (+S.minEng === 0 || (!v.hidden && v.eng >= +S.minEng)) &&
+    matchesLang(v) && matchesAi(v, S.ai) && (+S.minEng === 0 || (!v.hidden && v.eng >= +S.minEng)) &&
     (S.format === "all" || (S.format === "short") === v.short) &&
     v.ageH <= +S.period);
 }
@@ -186,7 +182,8 @@ function basePool(ai = S.ai) {
 const MIN_SUBS = 1000;
 const ratioOk = (v) => v.subs >= MIN_SUBS && !v.ch.endsWith(" - Topic");
 const MULTS = [2, 5, 10, 50];
-const MIN_VIEWS = [0, 10000, 100000, 1000000];
+const MIN_VIEWS = [0, 10000, 50000, 100000, 500000, 1000000, 5000000];
+const PERIODS = { 12: "12시간", 24: "24시간", 48: "2일", 72: "3일", 120: "5일", 168: "7일" };
 const SIZES = {
   all: { label: "전체", lo: MIN_SUBS, hi: Infinity },
   s: { label: "1천~1만", lo: 1e3, hi: 1e4 },
@@ -195,6 +192,9 @@ const SIZES = {
   xl: { label: "100만 이상", lo: 1e6, hi: Infinity },
 };
 const inSize = (v, k) => ratioOk(v) && v.subs >= SIZES[k].lo && v.subs < SIZES[k].hi;
+// The ratio views start at 10,000 views (below that the ratio is noise), the others at no limit.
+const usesRatio = () => S.view === "outlier" || S.view === "insight";
+const minViews = () => usesRatio() ? S.minViews : S.minAll;
 const eligible = (v) => inSize(v, S.size) && v.views >= S.minViews;
 const isHit = (v) => v.outlier != null && v.outlier >= S.mult;
 
@@ -267,14 +267,37 @@ function renderChips(pool, t) {
     ...cats.map(([c, n]) => chip(catName(c), S.cat === c, () => { S.cat = S.cat === c ? null : c; update(); }, n)));
 }
 
-// Each count shows how many videos picking that chip would list.
-function renderAiChips(t) {
-  const any = basePool("all");
-  const pool = S.view === "outlier" || S.view === "insight" ? any.filter((v) => eligible(v) && isHit(v)) : any;
-  const list = S.view === "insight" ? pool : apply(pool, t);
-  $("ai").replaceChildren(h("span", { class: "chip-label" }, "AI"),
-    ...Object.entries(AI_FILTERS).map(([k, label]) =>
-      chip(label, S.ai === k, () => { S.ai = k; update(); }, list.filter((v) => matchesAi(v, k)).length)));
+// Videos of the current view before the category/keyword/text filters.
+function viewPool(raw) {
+  if (usesRatio()) return raw.filter((v) => eligible(v) && isHit(v));
+  return raw.filter((v) => v.views >= minViews());
+}
+
+// How many videos would be listed with these settings changed: the number on a chip.
+function countWith(change, t) {
+  const keep = { ...S };
+  Object.assign(S, change);
+  const pool = viewPool(basePool());
+  const n = S.view === "insight" ? pool.length : apply(pool, t).length;
+  Object.assign(S, keep);
+  return n;
+}
+
+function chipRow(id, label, options, t) {
+  $(id).replaceChildren(...(options.length ? [h("span", { class: "chip-label" }, label)] : []),
+    ...options.map(([text, change, on = Object.entries(change).every(([k, x]) => S[k] === x)]) =>
+      chip(text, on,
+        () => { Object.assign(S, change); update(); }, countWith(change, t))));
+}
+
+function renderFilterChips(t) {
+  chipRow("periods", "업로드", Object.entries(PERIODS).map(([k, label]) => [label + " 이내", { period: k }]), t);
+  // One choice for every tab.
+  chipRow("minViews", "조회수", MIN_VIEWS.map((m) =>
+    [m ? fmt(m).replace(".0", "") + " 이상" : "제한 없음", { minViews: m, minAll: m }, minViews() === m]), t);
+  chipRow("ai", "AI", Object.entries(AI_FILTERS).map(([k, label]) => [label, { ai: k }]), t);
+  chipRow("mults", "배율", usesRatio() ? MULTS.map((m) => [`${m}배 이상`, { mult: m }]) : [], t);
+  chipRow("sizes", "구독자", usesRatio() ? Object.entries(SIZES).map(([k, s]) => [s.label, { size: k }]) : [], t);
 }
 
 function regionKeywords() {
@@ -297,22 +320,6 @@ function renderChannelChips(raw) {
       h("pre", {}, '"channels": ["@채널핸들", "https://www.youtube.com/@다른채널"]')]),
     missing.length ? h("p", {}, "찾지 못했거나 아직 확인 전인 채널: " + missing.map((w) => w.t).join(", ")) : "",
     DATA.configUrl ? h("a", { class: "btn", href: DATA.configUrl, target: "_blank", rel: "noopener" }, "채널 설정 열기") : "");
-}
-
-// Filters of the "구독자 대비" view. Each count shows what picking that chip would give.
-function renderOutlierChips(raw) {
-  const on = S.view === "outlier" || S.view === "insight";
-  const group = (id, label, chips) =>
-    $(id).replaceChildren(...(on ? [h("span", { class: "chip-label" }, label), ...chips()] : []));
-  const n = (mult, size, min) =>
-    raw.filter((v) => inSize(v, size) && v.outlier >= mult && v.views >= min).length;
-  group("mults", "배율", () => MULTS.map((m) =>
-    chip(`${m}배 이상`, S.mult === m, () => { S.mult = m; update(); }, n(m, S.size, S.minViews))));
-  group("sizes", "구독자", () => Object.entries(SIZES).map(([k, s]) =>
-    chip(s.label, S.size === k, () => { S.size = k; update(); }, n(S.mult, k, S.minViews))));
-  group("minViews", "조회수", () => MIN_VIEWS.map((m) =>
-    chip(m ? fmt(m).replace(".0", "") + " 이상" : "제한 없음", S.minViews === m, () => { S.minViews = m; update(); },
-      n(S.mult, S.size, m))));
 }
 
 function renderWatchKpis(list) {
@@ -526,11 +533,10 @@ function update(resetPaging = true) {
     // Shorts and long videos have very different ratios, so "대박" is the top 10% of the pool.
     outlier: Math.max(2, percentile(raw.filter(ratioOk).map((v) => v.outlier), 0.9)),
   };
-  const pool = S.view === "outlier" ? raw.filter((v) => eligible(v) && isHit(v)) : raw;
+  const pool = viewPool(raw);
   const list = apply(pool, t);
-  renderAiChips(t);
-  renderChannelChips(raw);
-  renderOutlierChips(raw);
+  renderFilterChips(t);
+  renderChannelChips(pool);
   if (saved) return renderSaved();
   if (insight) {
     for (const id of ["signals", "keywords", "cats"]) $(id).replaceChildren();
@@ -547,7 +553,7 @@ function setView(view, extra = {}) {
   Object.assign(S, { view, sort, cat: null, kw: null, signal: null, chan: null, q: "" }, extra);
   // Title patterns only make sense within one language.
   if (view === "insight" && S.lang === "all") S.lang = DATA.regions.find((r) => r.code === S.region)?.lang || "all";
-  $("q").value = S.q; $("region").value = S.region; $("lang").value = S.lang; $("period").value = S.period;
+  $("q").value = S.q; $("region").value = S.region; $("lang").value = S.lang;
   update();
 }
 
@@ -803,9 +809,8 @@ async function boot() {
     $(id).value = S[key];
     $(id).onchange = (e) => { S[key] = e.target.value; update(); };
   }
-  reg.value = S.region; $("period").value = S.period; $("sort").value = S.sort; $("q").value = S.q;
+  reg.value = S.region; $("sort").value = S.sort; $("q").value = S.q;
   reg.onchange = () => { S.region = reg.value; update(); };
-  $("period").onchange = (e) => { S.period = e.target.value; update(); };
   $("sort").onchange = (e) => { S.sort = e.target.value; update(); };
   let timer;
   $("q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { S.q = e.target.value.trim(); update(); }, 150); };

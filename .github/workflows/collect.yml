@@ -3,7 +3,13 @@ name: collect
 on:
   schedule:
     - cron: "17 */2 * * *"   # every 2 hours (UTC); GitHub may delay scheduled runs a bit
-  workflow_dispatch:          # "Run workflow" button in the Actions tab
+  workflow_dispatch:          # "Run workflow" button in the Actions tab: collects once, right away
+    inputs:
+      auto:
+        description: "자동 수집 (2시간마다)"
+        type: choice
+        options: ["그대로 두기", "켜기", "끄기"]
+        default: "그대로 두기"
   push:
     branches: [main]
     paths: ["config.json", "collector/**", "site/**", ".github/workflows/**"]
@@ -18,7 +24,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Scheduled runs stop here while automatic collection is switched off (auto.txt on `data`).
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            auto=$(gh api -H "Accept: application/vnd.github.raw" "repos/${{ github.repository }}/contents/auto.txt?ref=data" 2>/dev/null || echo on)
+            if [ "$auto" = "off" ]; then run=false; echo "Automatic collection is off."; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   collect:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -35,7 +61,16 @@ jobs:
           if git ls-remote --exit-code --heads origin data >/dev/null; then
             git fetch --depth=1 origin data
             git show origin/data:state.json > state/state.json || true
+            git show origin/data:auto.txt > state/auto.txt 2>/dev/null || echo on > state/auto.txt
           fi
+          case "$AUTO" in
+            "켜기") echo on > state/auto.txt ;;
+            "끄기") echo off > state/auto.txt ;;
+          esac
+          [ -s state/auto.txt ] || echo on > state/auto.txt
+          echo "AUTO_COLLECT=$(cat state/auto.txt)" >> "$GITHUB_ENV"
+        env:
+          AUTO: ${{ inputs.auto }}
 
       - uses: actions/setup-python@v5
         with:
@@ -60,7 +95,7 @@ jobs:
           git init -q -b data
           git config user.name "hype-bot"
           git config user.email "hype-bot@users.noreply.github.com"
-          git add state.json
+          git add state.json auto.txt
           git commit -q -m "state $(date -u +%FT%TZ)"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data:data
 

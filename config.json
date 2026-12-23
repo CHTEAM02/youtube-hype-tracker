@@ -32,7 +32,9 @@
   "search_window_days": 3,
 
   "track_days": 7,
-  "max_tracked": 6000,
+  "max_tracked": 8000,
+  "archive_days": 30,
+  "max_archived": 22000,
   "snapshot_keep_hours": 72,
   "velocity_window_hours": 6,
 

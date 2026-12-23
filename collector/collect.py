@@ -168,6 +168,22 @@ def discover(client, cfg, state, now, now_min, log):
                     state["videos"][vid]["sources"][source] = now_min
         searched.update({"|".join(p): now_min for p in due})
         log.append(f"keyword search: {len(new_ids)} videos for {len(due)} of {len(pairs)} keywords")
+    # Once per keyword: also look back over the whole archive window.
+    done = state.setdefault("backfilled", [])
+    done[:] = [k for k in done if k in {"|".join(p) for p in pairs}]
+    langs = {r["code"]: r.get("lang", "") for r in cfg["regions"]}
+    for q, code in pairs:
+        if f"{q}|{code}" in done:
+            continue
+        ids = client.search_ids(q, code, langs.get(code, ""), iso(now - timedelta(days=cfg.get("archive_days", 30))))
+        for item in client.videos([i for i in ids if i not in fetched]):
+            upsert_video(state, item, now_min, None, code)
+            fetched.add(item["id"])
+        for vid in ids:
+            if vid in state["videos"]:
+                state["videos"][vid]["sources"].setdefault(f"kw:{q}", now_min)
+        done.append(f"{q}|{code}")
+        log.append(f"look back {q} ({code}): {len(ids)} videos")
     return fetched
 
 
@@ -216,7 +232,12 @@ def watch_channels(client, cfg, state, now, now_min, fetched, log):
         if now_min - w.get("baseT", 0) >= 24 * 60 - 30:
             # Usual views = median of recent uploads that had at least a week to collect views.
             views = {"long": [], "short": []}
-            for item in client.videos([vid for vid, published in uploads if published < since]):
+            archive_since = iso(now - timedelta(days=cfg.get("archive_days", 30)))
+            old = {vid: published for vid, published in uploads if published < since}
+            for item in client.videos(list(old)):
+                if old[item["id"]] >= archive_since:
+                    upsert_video(state, item, now_min, f"ch:{w['id']}", None)
+                    fetched.add(item["id"])
                 if "viewCount" in item.get("statistics", {}):
                     views[length_kind(duration_sec(item["contentDetails"].get("duration")), cfg)].append(
                         int(item["statistics"]["viewCount"]))
@@ -228,32 +249,44 @@ def length_kind(dur, cfg):
     return "short" if dur is not None and dur <= cfg.get("shorts_max_seconds", 180) else "long"
 
 
+def is_archived(v, cfg, now, now_min):
+    """Past the tracking window and no longer in a chart: re-read once a day, for the 30-day view."""
+    age_days = (now - parse_iso(v["published"])).total_seconds() / 86400 if v.get("published") else 999
+    in_chart = any(t >= now_min - 48 * 60 for k, t in v["sources"].items() if k.startswith("chart:"))
+    return age_days > cfg.get("track_days", 7) and not in_chart
+
+
 def prune(cfg, state, now, now_min):
     keep_min = cfg.get("snapshot_keep_hours", 72) * 60
-    track_days = cfg.get("track_days", 7)
+    archive_days = cfg.get("archive_days", 30)
     recent_source = now_min - 48 * 60
     for vid in list(state["videos"]):
         v = state["videos"][vid]
         age_days = (now - parse_iso(v["published"])).total_seconds() / 86400 if v.get("published") else 999
         seen_recently = any(t >= recent_source for t in v["sources"].values())
-        if age_days > track_days and not seen_recently:
+        if age_days > archive_days and not seen_recently:
             del state["videos"][vid]
             continue
         # Keep the newest snapshot at least; drop the rest beyond the window.
         v["snaps"] = [s for s in v["snaps"] if s[0] >= now_min - keep_min] or v["snaps"][-1:]
-        v["sources"] = {k: t for k, t in v["sources"].items() if t >= now_min - track_days * 1440}
+        v["sources"] = {k: t for k, t in v["sources"].items() if t >= now_min - archive_days * 1440}
     # Cap: drop the slowest videos if we track too many. Videos without a score yet (just
     # discovered) and small-channel breakouts go last: ranking by speed alone loses both.
-    cap = cfg.get("max_tracked", 6000)
-    if len(state["videos"]) > cap:
+    archived = {vid for vid, v in state["videos"].items() if is_archived(v, cfg, now, now_min)}
+    for group, cap in ((set(state["videos"]) - archived, cfg.get("max_tracked", 8000)),
+                       (archived, cfg.get("max_archived", 22000))):
+        if len(group) <= cap:
+            continue
+
         def keep_rank(vid):
             v = state["videos"][vid]
             if v["channelId"] in watch_ids(state):
                 return (True, float("inf"))
             breakout = (v.get("outlier") or 0) >= 5 and (v.get("subs") or 0) >= 1000 \
                 and not v["channel"].endswith(" - Topic")
-            return ("score" not in v or breakout, v.get("score", 0))
-        ranked = sorted(state["videos"], key=keep_rank, reverse=True)
+            # Speed says nothing about an old video: keep the most viewed ones.
+            return ("score" not in v or breakout, v["snaps"][-1][1] if vid in archived else v.get("score", 0))
+        ranked = sorted(group, key=keep_rank, reverse=True)
         for vid in ranked[cap:]:
             del state["videos"][vid]
 
@@ -262,8 +295,9 @@ def watch_ids(state):
     return {w["id"] for w in state.get("watch", {}).values() if w.get("id")}
 
 
-def refresh_tracked(client, state, fetched, now_min):
-    stale = [vid for vid in state["videos"] if vid not in fetched]
+def refresh_tracked(client, cfg, state, fetched, now, now_min):
+    stale = [vid for vid, v in state["videos"].items() if vid not in fetched and
+             (now_min - v["snaps"][-1][0] >= 23 * 60 or not is_archived(v, cfg, now, now_min))]
     items = client.videos(stale)
     returned = set()
     for item in items:
@@ -341,8 +375,11 @@ def compute_metrics(cfg, state, now, now_min):
         views, likes, comments = snaps[-1][1:]
         age_h = max((now - parse_iso(v["published"])).total_seconds() / 3600, 0.5)
         lifetime = views / age_h
-        recent = rate_between(snaps, now_min - w, now_min)
-        prev = rate_between(snaps, now_min - 2 * w, now_min - w)
+        # Archived videos are read once a day, so their windows are a day long.
+        last = snaps[-1][0]
+        win = max(w, last - snaps[-2][0]) if len(snaps) > 1 else w
+        recent = rate_between(snaps, last - win, last)
+        prev = rate_between(snaps, last - 2 * win, last - win)
         # Not enough of a gap between the two windows → no acceleration yet.
         accel = (recent / prev) if (recent is not None and prev) else None
         eng = (likes + 2 * comments) / views * 100 if views else 0
@@ -376,21 +413,23 @@ def spark(snaps, now_min, hours=48, points=16):
 
 
 def build_site_data(cfg, state, now, now_min, run_info):
-    videos = []
+    """(data.json, data-old.json): the last week, and older videos the page loads only when asked."""
+    videos, older = [], []
     kw_regions = {}
     for q, code in keyword_pairs(cfg.get("keywords") or []):
         kw_regions.setdefault(q, []).append(code)
     for vid, v in state["videos"].items():
-        if v["ageH"] > cfg.get("track_days", 7) * 24:
+        if v["ageH"] > cfg.get("archive_days", 30) * 24:
             continue
+        old = v["ageH"] > cfg.get("track_days", 7) * 24
         is_short = v.get("short", v.get("shortGuess", False))
         sources = sorted(v["sources"])
-        videos.append({
+        out = {
             "id": vid, "t": v["title"], "ch": v["channel"], "chId": v["channelId"],
             "cat": v["cat"], "pub": v["published"], "dur": v["dur"], "short": bool(is_short),
             "shortSure": "short" in v, "reg": v["regions"], "lang": lang_of(v), "ai": v.get("ai"),
             "kw": [s[3:] for s in sources if s.startswith("kw:") and s[3:] in kw_regions],
-            "rank": min(v.get("ranks", {}).values(), default=None),
+            "rank": None if old else min(v.get("ranks", {}).values(), default=None),
             "tags": v.get("tags", []),
             "ageH": v["ageH"], "views": v["views"], "likes": v["likes"], "comments": v["comments"],
             "hidden": v.get("statsHidden", False),
@@ -398,8 +437,13 @@ def build_site_data(cfg, state, now, now_min, run_info):
             "eng": v["eng"], "subs": v["subs"], "outlier": v["outlier"], "vsAvg": v["vsAvg"],
             "vsUsual": v["vsUsual"], "score": v["score"],
             "spark": spark(v["snaps"], now_min),
-        })
+        }
+        if old:  # keep the big file small: the page does not use these
+            for k in ("pub", "likes", "comments"):
+                del out[k]
+        (older if old else videos).append(out)
     videos.sort(key=lambda x: x["score"], reverse=True)
+    older.sort(key=lambda x: x["score"], reverse=True)
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     return {
         "generatedAt": iso(now),
@@ -411,9 +455,11 @@ def build_site_data(cfg, state, now, now_min, run_info):
                   else {"id": None, "t": ref} for ref, w in state.get("watch", {}).items()],
         "digest": {k: state.get("digest", {}).get(k) for k in ("day", "items")},
         "configUrl": f"https://github.com/{repo}/edit/main/config.json" if repo else "",
+        "actionsUrl": f"https://github.com/{repo}/actions/workflows/collect.yml" if repo else "",
+        "auto": os.environ.get("AUTO_COLLECT", "on") != "off",
         "run": run_info,
         "videos": videos,
-    }
+    }, {"generatedAt": iso(now), "videos": older}
 
 
 def main():
@@ -458,7 +504,7 @@ def main():
         fetched = discover(client, cfg, state, now, now_min, log)
         watch_channels(client, cfg, state, now, now_min, fetched, log)
         prune(cfg, state, now, now_min)
-        refresh_tracked(client, state, fetched, now_min)
+        refresh_tracked(client, cfg, state, fetched, now, now_min)
         refresh_channels(client, state, now_min)
     except QuotaExceeded as e:
         status = "quota"
@@ -478,7 +524,9 @@ def main():
     run_info = {"status": status, "units": client.used, "unitsToday": state["quota"][day],
                 "tracked": len(state["videos"]), "log": log, "mock": args.mock}
     save_json(args.state, state)
-    save_json(args.out, build_site_data(cfg, state, now, now_min, run_info))
+    recent, older = build_site_data(cfg, state, now, now_min, run_info)
+    save_json(args.out, recent)
+    save_json(Path(args.out).with_name(Path(args.out).stem + "-old.json"), older)
     print(json.dumps(run_info, ensure_ascii=False))
 
 

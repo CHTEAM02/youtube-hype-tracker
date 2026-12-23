@@ -1,5 +1,6 @@
 state/
 site/data.json
+site/data-old.json
 __pycache__/
 *.tmp
 .claude/

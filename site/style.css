@@ -60,6 +60,8 @@ h2 { font-size: 1rem; margin: 0 0 12px; }
 .digest, .notice { margin-bottom: 14px; }
 .digest ol { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
 .digest .title { -webkit-line-clamp: 1; }
+.notice ol { margin: 0 0 10px; padding-left: 20px; font-size: 0.88rem; }
+.filters > .sub-line { margin: 0; }
 .notice p { margin: 0 0 10px; font-size: 0.88rem; }
 .notice pre { margin: 0 0 10px; padding: 10px; border-radius: 8px; background: var(--surface-2); font-size: 0.82rem; overflow-x: auto; }
 .save { white-space: nowrap; flex: none; border: 1px solid var(--border); background: none; color: var(--text-secondary); border-radius: 6px;

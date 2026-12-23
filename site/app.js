@@ -20,6 +20,7 @@ const SHELL = `
     <button data-v="saved">보관함</button>
   </nav>
 
+  <section class="card notice" id="autoInfo" hidden></section>
   <section class="card digest" id="digest" hidden></section>
   <section class="card notice" id="watchInfo" hidden></section>
 
@@ -59,6 +60,7 @@ const SHELL = `
       <input id="q" type="search" placeholder="제목·채널·태그 검색" aria-label="검색" />
     </div>
     <div class="chips" id="periods" aria-label="업로드 기간"></div>
+    <p class="sub-line" id="oldInfo" role="status" hidden></p>
     <div class="chips" id="minViews" aria-label="최소 조회수"></div>
     <div class="chips" id="ai" aria-label="AI 사용 표기"></div>
     <div class="chips" id="chans" aria-label="채널"></div>
@@ -183,7 +185,8 @@ const MIN_SUBS = 1000;
 const ratioOk = (v) => v.subs >= MIN_SUBS && !v.ch.endsWith(" - Topic");
 const MULTS = [2, 5, 10, 50];
 const MIN_VIEWS = [0, 10000, 50000, 100000, 500000, 1000000, 5000000];
-const PERIODS = { 12: "12시간", 24: "24시간", 48: "2일", 72: "3일", 120: "5일", 168: "7일" };
+const PERIODS = { 12: "12시간", 24: "24시간", 48: "2일", 72: "3일", 120: "5일", 168: "7일", 336: "14일", 720: "30일" };
+const RECENT_HOURS = 168;  // data.json covers this much; older videos are in data-old.json
 const SIZES = {
   all: { label: "전체", lo: MIN_SUBS, hi: Infinity },
   s: { label: "1천~1만", lo: 1e3, hi: 1e4 },
@@ -283,11 +286,31 @@ function countWith(change, t) {
   return n;
 }
 
+// The older videos are a big file, so it is only loaded once such a period is chosen.
+let oldLoad = null;  // null: not asked, "loading", "done", "failed"
+async function loadOld() {
+  oldLoad = "loading";
+  try {
+    const res = await fetch(DATA_URL.replace("data.json", "data-old.json"), { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    const have = new Set(DATA.videos.map((v) => v.id));
+    DATA.videos.push(...(await res.json()).videos.filter((v) => !have.has(v.id)));
+    oldLoad = "done";
+  } catch (e) {
+    oldLoad = "failed";
+  }
+  update();
+}
+
 function chipRow(id, label, options, t) {
   $(id).replaceChildren(...(options.length ? [h("span", { class: "chip-label" }, label)] : []),
     ...options.map(([text, change, on = Object.entries(change).every(([k, x]) => S[k] === x)]) =>
       chip(text, on,
-        () => { Object.assign(S, change); update(); }, countWith(change, t))));
+        () => {
+          Object.assign(S, change);
+          if (change.period && oldLoad === "failed") oldLoad = null;  // choosing it again retries
+          update();
+        }, +(change.period ?? S.period) > RECENT_HOURS && oldLoad !== "done" ? null : countWith(change, t))));
 }
 
 function renderFilterChips(t) {
@@ -524,6 +547,12 @@ function update(resetPaging = true) {
   $("sort").hidden = $("q").hidden = insight;
   $("sort").querySelector("[value=vsUsual]").hidden = !watch;
   $("sort").value = S.sort;
+  const needOld = +S.period > RECENT_HOURS && !saved;
+  if (needOld && !oldLoad) loadOld();
+  $("oldInfo").hidden = !needOld || oldLoad === "done";
+  $("oldInfo").textContent = oldLoad === "failed"
+    ? "7일 지난 영상을 불러오지 못했습니다. 지금은 최근 7일 영상만 보입니다. 기간을 다시 누르면 재시도합니다."
+    : "7일 지난 영상을 불러오는 중입니다…";
   renderDigest();
   renderSavedCount();
   if (S.kw && !regionKeywords().includes(S.kw)) S.kw = null;
@@ -734,7 +763,7 @@ function renderInsight(raw) {
 function keywordReport() {
   const rows = DATA.keywords.flatMap((k) => DATA.kwRegions[k].map((code) => {
     const lang = DATA.regions.find((r) => r.code === code)?.lang;
-    const all = DATA.videos.filter((v) => v.kw.includes(k) && v.reg.includes(code));
+    const all = DATA.videos.filter((v) => v.ageH <= RECENT_HOURS && v.kw.includes(k) && v.reg.includes(code));
     const own = all.filter((v) => v.lang === lang);
     const hits = own.filter((v) => ratioOk(v) && v.views >= 10000 && v.outlier >= 5);
     const eng = own.filter((v) => !v.hidden).map((v) => v.eng);
@@ -785,8 +814,30 @@ function renderMeta() {
   meta.replaceChildren(parts.join(" · "));
   if (r.mock) meta.append(" · ", h("span", { class: "warn" }, "테스트(가짜) 데이터"));
   if (r.status === "quota") meta.append(" · ", h("span", { class: "warn" }, "할당량 소진으로 일부만 수집"));
-  if (hrs > 6) meta.append(" · ", h("span", { class: "warn" }, "수집이 멈춘 것 같아요 (GitHub Actions 확인)"));
+  if (hrs > 6 && DATA.auto !== false) meta.append(" · ", h("span", { class: "warn" }, "수집이 멈춘 것 같아요 (GitHub Actions 확인)"));
+  if (DATA.actionsUrl) {
+    meta.append(" · ", h("button", { class: "link", "aria-expanded": "false", onclick: (e) => {
+      const box = $("autoInfo");
+      box.hidden = !box.hidden;
+      e.target.setAttribute("aria-expanded", String(!box.hidden));
+    } }, DATA.auto === false ? "자동 수집 꺼짐" : "자동 수집 켜짐"));
+    renderAutoInfo();
+  }
   if (DATA.configUrl) { $("configLink").href = DATA.configUrl; $("configLink").hidden = false; }
+}
+
+// The page holds no GitHub credentials, so the switch itself is GitHub's "Run workflow" form.
+function renderAutoInfo() {
+  const off = DATA.auto === false;
+  $("autoInfo").replaceChildren(
+    h("h2", {}, off ? "자동 수집이 꺼져 있습니다" : "자동 수집이 켜져 있습니다 (2시간마다)"),
+    h("ol", {},
+      h("li", {}, "아래 버튼을 눌러 GitHub 화면을 엽니다. (저장소 주인으로 로그인되어 있어야 합니다)"),
+      h("li", {}, "오른쪽의 “Run workflow”를 누릅니다."),
+      h("li", {}, `“자동 수집”에서 “${off ? "켜기" : "끄기"}”를 고르고 초록색 “Run workflow”를 누릅니다.`)),
+    h("p", {}, "“그대로 두기”로 실행하면 설정은 바꾸지 않고 지금 한 번만 수집합니다. 1~2분 뒤 새로고침하면 반영됩니다."),
+    h("p", {}, "꺼 두면 그동안 올라온 영상을 놓칠 수 있고, 현재 속도·가속도·오늘의 추천도 갱신되지 않습니다."),
+    h("a", { class: "btn", href: DATA.actionsUrl, target: "_blank", rel: "noopener" }, "GitHub에서 바꾸기"));
 }
 
 async function boot() {

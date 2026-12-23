@@ -17,6 +17,7 @@ const SHELL = `
     <button data-v="outlier">구독자 대비</button>
     <button data-v="watch">경쟁 채널</button>
     <button data-v="insight">분석</button>
+    <button data-v="similar">비슷한 영상</button>
     <button data-v="saved">보관함</button>
   </nav>
 
@@ -80,6 +81,7 @@ const SHELL = `
 
   <section id="insight" hidden></section>
   <section id="saved" hidden></section>
+  <section id="similar" hidden></section>
 
   <section id="listWrap">
     <ol class="list" id="list"></ol>
@@ -510,7 +512,8 @@ function item(v, i, t) {
         S.view !== "outlier" ? stat("구독자 대비", times(v.outlier)) : null,
         stat("채널 평균 대비", times(v.vsAvg)),
         v.vsUsual != null && S.view !== "watch" ? stat("평소 대비", times(v.vsUsual)) : null,
-        stat("참여율", v.hidden ? "비공개" : v.eng.toFixed(1) + "%"))),
+        stat("참여율", v.hidden ? "비공개" : v.eng.toFixed(1) + "%"),
+        h("button", { class: "link", onclick: () => findSimilar(v) }, "비슷한 영상 찾기"))),
     h("div", { class: "spark-box" },
       saveButton(v),
       S.view === "watch" ? h("div", { class: "score" }, "평소 대비 ", h("b", {}, times(v.vsUsual)))
@@ -537,12 +540,19 @@ function update(resetPaging = true) {
     b.setAttribute("aria-pressed", String(b.dataset.v === S.view));
   }
   const saved = S.view === "saved", insight = S.view === "insight", watch = S.view === "watch";
-  $("filters").hidden = $("kpis").hidden = saved;
-  $("chartCard").hidden = $("listWrap").hidden = saved || insight;
+  const similar = S.view === "similar";
+  $("filters").hidden = $("kpis").hidden = saved || similar;
+  $("chartCard").hidden = $("listWrap").hidden = saved || insight || similar;
   if (watch) $("chartCard").hidden = true;
   if (insight) $("kpis").hidden = true;
   $("saved").hidden = !saved;
   $("insight").hidden = !insight;
+  $("similar").hidden = !similar;
+  if (similar) {
+    renderDigest();
+    renderSavedCount();
+    return renderSimilar();
+  }
   $("region").hidden = watch;
   $("sort").hidden = $("q").hidden = insight;
   $("sort").querySelector("[value=vsUsual]").hidden = !watch;
@@ -785,6 +795,264 @@ function keywordReport() {
     h("p", { class: "sub-line" }, "“5배 이상”은 현지 언어 영상 중 구독자 1천 명 이상 채널, 조회수 1만 회 이상만 셉니다. 15% 이상이면 좋음, 5% 이상이면 보통입니다."));
 }
 const pct100 = (x) => Math.round(x * 100) + "%";
+
+// ------------------------------------------------------------------ similar videos (search by address)
+
+// This page is public and holds no API key of its own, so the search uses a key the user
+// pastes once. It stays in this browser's localStorage and is sent only to googleapis.com.
+const KEY_STORE = "hype-yt-key";
+const ytKey = () => localStorage.getItem(KEY_STORE) || "";
+const WITHIN = [["", "전체 기간"], ["365", "최근 1년"], ["30", "최근 30일"], ["7", "최근 7일"]];
+const SIM_SORTS = [
+  ["rel", "관련도순", (a, b) => a.rel - b.rel],
+  ["views", "조회수순", (a, b) => b.views - a.views],
+  ["outlier", "구독자 대비순", (a, b) => (b.outlier ?? -1) - (a.outlier ?? -1)],
+  ["vph", "시간당 조회수순", (a, b) => b.vph - a.vph],
+  ["new", "최신순", (a, b) => a.ageH - b.ageH],
+];
+const SIM = { text: "", id: null, src: null, q: "", within: "", sort: "rel", busy: false, error: "", results: null, keyOpen: false };
+
+function videoId(text) {
+  text = text.trim();
+  if (/^[\w-]{11}$/.test(text)) return text;
+  let u;
+  try { u = new URL(/^https?:/i.test(text) ? text : "https://" + text); } catch (e) { return null; }
+  const host = u.hostname.replace(/^(www|m|music)\./, "");
+  let id = null;
+  if (host === "youtu.be") id = u.pathname.split("/")[1];
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    id = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{11})/)?.[1] || u.searchParams.get("v");
+  }
+  return id && /^[\w-]{11}$/.test(id) ? id : null;
+}
+
+function apiError(status, body) {
+  const e = body.error || {}, reason = e.errors?.[0]?.reason || "", msg = e.message || "";
+  if (reason === "quotaExceeded" || reason === "dailyLimitExceeded") return "오늘 API 할당량을 다 썼습니다. 한국 시간 오후 4~5시쯤 다시 채워집니다.";
+  if (/API key not valid/i.test(msg)) return "API 키가 올바르지 않습니다. 키를 다시 확인해 주세요.";
+  if (/referer|referrer|are blocked/i.test(msg)) return "이 API 키는 이 주소에서 쓸 수 없게 제한되어 있습니다. Google Cloud의 키 제한 설정을 확인해 주세요.";
+  if (reason === "accessNotConfigured" || /has not been used|is disabled/i.test(msg)) return "이 키의 프로젝트에서 YouTube Data API v3가 켜져 있지 않습니다.";
+  return `YouTube API 오류 (${status}): ${msg || "알 수 없는 오류"}`;
+}
+
+async function yt(path, params) {
+  const url = new URL("https://www.googleapis.com/youtube/v3/" + path);
+  for (const [k, v] of Object.entries(params)) if (v != null && v !== "") url.searchParams.set(k, v);
+  url.searchParams.set("key", ytKey());
+  let res;
+  try {
+    res = await fetch(url);
+  } catch (e) {
+    throw new Error("YouTube에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.");
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(apiError(res.status, body));
+  return body;
+}
+
+async function channelSubs(ids) {
+  const res = await yt("channels", { part: "statistics", id: [...new Set(ids)].join(","), maxResults: 50 });
+  return new Map((res.items || []).filter((c) => !c.statistics.hiddenSubscriberCount)
+    .map((c) => [c.id, +c.statistics.subscriberCount]));
+}
+
+function isoSeconds(d) {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(d || "");
+  return m ? (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0) : null;
+}
+
+// Same field names as the tracked videos, so thumb(), saveButton() and the formatters work on it.
+// There is no snapshot history for these, so the speed is the average since upload.
+function simVideo(it, subs) {
+  const sn = it.snippet, st = it.statistics || {};
+  const views = +st.viewCount || 0;
+  const ageH = Math.max(0.1, (Date.now() - new Date(sn.publishedAt)) / 36e5);
+  const hidden = st.likeCount == null;
+  const sub = subs.get(sn.channelId) || 0;
+  return {
+    id: it.id, t: sn.title, ch: sn.channelTitle, chId: sn.channelId, cat: sn.categoryId, tags: sn.tags || [],
+    lang: (sn.defaultAudioLanguage || sn.defaultLanguage || "").slice(0, 2),
+    dur: isoSeconds(it.contentDetails?.duration), short: false, ageH, views, hidden, subs: sub,
+    eng: hidden || !views ? null : (+st.likeCount + 2 * (+st.commentCount || 0)) / views * 100,
+    outlier: sub >= MIN_SUBS ? views / sub : null, vph: views / ageH,
+  };
+}
+
+// The words of the title are the search: YouTube's API no longer has a "related videos" query.
+function queryFrom(v) {
+  const words = [];
+  for (const w of bare(v.t).match(/[\p{L}\p{N}]+/gu) || []) {
+    const low = w.toLowerCase();
+    if (STOP.has(low) || (low.length < 2 && !/\d/.test(low)) || words.some((x) => x.toLowerCase() === low)) continue;
+    words.push(w);
+  }
+  return (words.length ? words.slice(0, 8) : v.tags.slice(0, 4)).join(" ");
+}
+
+async function simRun(fn) {
+  Object.assign(SIM, { busy: true, error: "" });
+  renderSimilar();
+  try {
+    await fn();
+  } catch (e) {
+    SIM.error = e.message;
+  }
+  SIM.busy = false;
+  renderSimilar();
+}
+
+async function simFetch() {
+  const after = SIM.within ? new Date(Date.now() - SIM.within * 864e5).toISOString() : null;
+  const found = await yt("search", { part: "id", type: "video", maxResults: 50, q: SIM.q,
+    publishedAfter: after, relevanceLanguage: SIM.src.lang });
+  const ids = (found.items || []).map((i) => i.id.videoId).filter((id) => id && id !== SIM.src.id);
+  if (!ids.length) { SIM.results = []; return; }
+  const res = await yt("videos", { part: "snippet,statistics,contentDetails", id: ids.join(",") });
+  const subs = await channelSubs(res.items.map((i) => i.snippet.channelId));
+  SIM.results = res.items.map((i) => ({ ...simVideo(i, subs), rel: ids.indexOf(i.id) }));
+}
+
+function simLookup() {
+  const id = videoId(SIM.text);
+  Object.assign(SIM, { id, src: null, results: null, q: "",
+    error: id ? "" : "유튜브 영상 주소를 알아보지 못했습니다. 영상 주소를 통째로 붙여 넣어 주세요." });
+  if (!id || !ytKey()) return renderSimilar();
+  return simRun(async () => {
+    const res = await yt("videos", { part: "snippet,statistics,contentDetails", id });
+    if (!res.items?.length) throw new Error("영상을 찾지 못했습니다. 비공개이거나 삭제된 영상일 수 있습니다.");
+    SIM.src = simVideo(res.items[0], await channelSubs([res.items[0].snippet.channelId]));
+    SIM.q = queryFrom(SIM.src);
+    if (!SIM.q) throw new Error("제목에서 검색어를 뽑지 못했습니다. 아래에 검색어를 직접 넣어 주세요.");
+    await simFetch();
+  });
+}
+
+function findSimilar(v) {
+  SIM.text = videoUrl(v);
+  setView("similar");
+  scrollTo(0, 0);
+  simLookup();
+}
+
+const lensUrl = (img) => "https://lens.google.com/uploadbyurl?url=" + encodeURIComponent(img);
+
+function simSource() {
+  const base = `https://i.ytimg.com/vi/${encodeURIComponent(SIM.id)}/`;
+  const lens = h("a", { class: "btn", href: lensUrl(base + "hqdefault.jpg"), target: "_blank", rel: "noopener" },
+    "구글 렌즈로 썸네일이 비슷한 영상 찾기");
+  // The large thumbnail does not exist for every video; a missing one comes back as a 120px placeholder.
+  const img = h("img", { class: "thumb big", alt: "", src: base + "hq720.jpg" });
+  const small = () => { img.src = base + "hqdefault.jpg"; };
+  img.addEventListener("error", small, { once: true });
+  img.addEventListener("load", () => {
+    if (img.naturalWidth <= 120) small(); else if (img.src.endsWith("hq720.jpg")) lens.href = lensUrl(img.src);
+  }, { once: true });
+  const v = SIM.src;
+  return h("section", { class: "card sim-src" },
+    h("a", { href: "https://www.youtube.com/watch?v=" + encodeURIComponent(SIM.id), target: "_blank", rel: "noopener" }, img),
+    h("div", { class: "sim-body" },
+      v ? [h("a", { class: "title", href: videoUrl(v), target: "_blank", rel: "noopener" }, v.t),
+        h("div", { class: "sub-line" }, `${v.ch} · ${ago(v.ageH)} · ${dur(v.dur)}`, v.subs ? ` · 구독자 ${fmt(v.subs)}` : ""),
+        h("div", { class: "stats" },
+          h("span", {}, "조회수 ", h("b", {}, fmt(v.views))),
+          h("span", {}, "구독자 대비 ", h("b", {}, times(v.outlier))),
+          h("span", {}, "참여율 ", h("b", {}, v.eng == null ? "비공개" : v.eng.toFixed(1) + "%")))]
+        : h("p", { class: "sub-line" }, SIM.busy ? "영상 정보를 불러오는 중입니다…" : "찾을 영상의 썸네일입니다."),
+      h("p", { class: "sub-line" }, "구글 렌즈는 썸네일 그림이 비슷한 것을 새 탭에서 찾아 줍니다. API 키 없이도 됩니다."),
+      lens));
+}
+
+function simKeyBox() {
+  if (ytKey() && !SIM.keyOpen) {
+    return h("p", { class: "sub-line sim-key" }, "API 키가 이 브라우저에 저장되어 있습니다 · ",
+      h("button", { class: "link", onclick: () => { SIM.keyOpen = true; renderSimilar(); } }, "바꾸기"), " · ",
+      h("button", { class: "link", onclick: () => {
+        if (!confirm("저장한 API 키를 이 브라우저에서 지울까요?")) return;
+        localStorage.removeItem(KEY_STORE);
+        renderSimilar();
+      } }, "지우기"));
+  }
+  const input = h("input", { class: "field", type: "password", autocomplete: "off", placeholder: "YouTube Data API 키", "aria-label": "YouTube Data API 키" });
+  return h("section", { class: "card notice" },
+    h("h2", {}, "유튜브 전체에서 찾으려면 API 키가 필요합니다"),
+    h("p", {}, "Google Cloud 콘솔 → “API 및 서비스” → “사용자 인증 정보”에서 YouTube Data API v3용 API 키를 만들어 붙여 넣으세요. 수집에 쓰는 키와 같은 프로젝트의 키를 써도 됩니다."),
+    h("p", {}, "키는 이 브라우저에만 저장되고 YouTube(googleapis.com)로만 보냅니다. 검색 한 번에 약 100유닛을 쓰며, 하루 무료 한도 10,000유닛을 수집기와 나눠 씁니다."),
+    h("form", { class: "sim-form", onsubmit: (e) => {
+      e.preventDefault();
+      const key = input.value.trim();
+      if (!key) return;
+      try {
+        localStorage.setItem(KEY_STORE, key);
+      } catch (err) {
+        return alert("키를 저장하지 못했습니다. 브라우저 저장 공간이나 설정을 확인해 주세요.");
+      }
+      SIM.keyOpen = false;
+      if (SIM.id && !SIM.src) simLookup(); else renderSimilar();
+    } },
+    input, h("button", { class: "btn primary" }, "키 저장"),
+    SIM.keyOpen ? h("button", { class: "btn", type: "button", onclick: () => { SIM.keyOpen = false; renderSimilar(); } }, "취소") : null));
+}
+
+function simItem(v, i) {
+  const stat = (l, val) => h("span", {}, l + " ", h("b", {}, val));
+  return h("li", { class: "item" },
+    h("div", { class: "rank" }, i + 1),
+    thumb(v),
+    h("div", { class: "body" },
+      h("a", { class: "title", href: videoUrl(v), target: "_blank", rel: "noopener", title: v.t }, v.t),
+      h("div", { class: "sub-line" },
+        h("a", { class: "ch-link", href: "https://www.youtube.com/channel/" + encodeURIComponent(v.chId), target: "_blank", rel: "noopener" }, v.ch),
+        ` · ${ago(v.ageH)} · ${dur(v.dur)}`, v.subs ? ` · 구독자 ${fmt(v.subs)}` : ""),
+      h("div", { class: "badges" },
+        v.chId === SIM.src.chId ? h("span", { class: "badge hot" }, "같은 채널") : null,
+        DATA.videos.some((x) => x.id === v.id) ? h("span", { class: "badge" }, "추적 중") : null,
+        h("span", { class: "badge" }, catName(v.cat)),
+        v.dur != null && v.dur <= 60 ? h("span", { class: "badge" }, "숏폼(추정)") : null),
+      h("div", { class: "stats" },
+        stat("조회수", fmt(v.views)),
+        stat("평균 속도", fmt(v.vph) + "/시간"),
+        stat("구독자 대비", times(v.outlier)),
+        stat("참여율", v.eng == null ? "비공개" : v.eng.toFixed(1) + "%"),
+        h("button", { class: "link", onclick: () => findSimilar(v) }, "이 영상으로 다시 찾기"))),
+    h("div", { class: "spark-box" },
+      saveButton(v),
+      h("div", { class: "score" }, "구독자 대비 ", h("b", {}, times(v.outlier)))));
+}
+
+function renderSimilar() {
+  const urlIn = h("input", { class: "field", type: "text", inputmode: "url", placeholder: "유튜브 영상 주소 붙여넣기 (예: https://www.youtube.com/watch?v=…)",
+    "aria-label": "유튜브 영상 주소", oninput: (e) => { SIM.text = e.target.value; } });
+  urlIn.value = SIM.text;
+  const parts = [
+    h("form", { class: "sim-form", onsubmit: (e) => { e.preventDefault(); if (!SIM.busy) simLookup(); } },
+      urlIn, h("button", { class: "btn primary", disabled: SIM.busy }, SIM.busy ? "찾는 중…" : "비슷한 영상 찾기")),
+    SIM.error ? h("p", { class: "sim-error", role: "alert" }, SIM.error) : null,
+    SIM.id ? simSource() : h("p", { class: "sub-line sim-key" }, "영상 주소를 넣으면 제목이 비슷한 영상을 유튜브 전체에서 찾고, 썸네일이 비슷한 영상은 구글 렌즈로 찾을 수 있습니다."),
+    simKeyBox(),
+  ];
+  if (SIM.src) {
+    const qIn = h("input", { class: "field", type: "text", "aria-label": "검색어", oninput: (e) => { SIM.q = e.target.value; } });
+    qIn.value = SIM.q;
+    parts.push(h("form", { class: "sim-form", onsubmit: (e) => {
+      e.preventDefault();
+      SIM.q = SIM.q.trim();
+      if (SIM.q && !SIM.busy) simRun(simFetch);
+    } },
+    h("span", { class: "chip-label" }, "검색어"), qIn,
+    h("select", { "aria-label": "업로드 기간", onchange: (e) => { SIM.within = e.target.value; } },
+      WITHIN.map(([k, label]) => h("option", { value: k, selected: k === SIM.within }, label))),
+    h("button", { class: "btn", disabled: SIM.busy }, "다시 검색 (약 100유닛)")));
+  }
+  if (SIM.results) {
+    const rows = [...SIM.results].sort(SIM_SORTS.find((s) => s[0] === SIM.sort)[2]);
+    parts.push(
+      h("div", { class: "chips sim-sort" }, h("span", { class: "chip-label" }, `비슷한 영상 ${rows.length}개`),
+        SIM_SORTS.map(([k, label]) => chip(label, SIM.sort === k, () => { SIM.sort = k; renderSimilar(); }))),
+      rows.length ? h("ol", { class: "list" }, rows.map(simItem))
+        : h("p", { class: "empty" }, "비슷한 영상을 찾지 못했습니다. 검색어를 줄이거나 기간을 넓혀 보세요."));
+  }
+  $("similar").replaceChildren(...parts.filter(Boolean));
+}
 
 // ------------------------------------------------------------------ tooltip
 

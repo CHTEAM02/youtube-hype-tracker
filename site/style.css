@@ -160,6 +160,22 @@ svg.spark .hit { fill: transparent; }
 .more { display: block; margin: 12px auto; }
 .empty { text-align: center; color: var(--text-secondary); padding: 30px 0; }
 
+.field {
+  flex: 1 1 220px; min-width: 0; font: inherit; font-size: 0.88rem; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-height: 38px;
+}
+.sim-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+.notice .sim-form { margin: 0; }
+.btn.primary { background: var(--text-primary); border-color: var(--text-primary); color: var(--surface-1); font-weight: 600; }
+.btn:disabled { opacity: .5; cursor: default; }
+.sim-error { margin: 0 0 14px; color: var(--accent); font-weight: 600; font-size: 0.88rem; }
+.sim-key { margin: 0 0 14px; }
+.sim-sort { margin-bottom: 10px; }
+.sim-src { display: grid; grid-template-columns: 240px 1fr; gap: 14px; align-items: start; margin-bottom: 14px; }
+.sim-body { min-width: 0; }
+.sim-src .btn { margin-top: 8px; white-space: normal; }
+.thumb.big { width: 240px; }
+
 .foot { margin-top: 26px; font-size: 0.76rem; color: var(--text-secondary); }
 .tip {
   position: fixed; z-index: 10; pointer-events: none; background: var(--text-primary, #191919); color: #fff;
@@ -185,4 +201,6 @@ svg.spark .hit { fill: transparent; }
   .example { margin-left: 128px; }
   .item.saved-item { grid-template-columns: 112px 1fr; grid-template-areas: "thumb body"; }
   .saved-head { flex-direction: column; align-items: flex-start; }
+  .sim-src { grid-template-columns: 1fr; }
+  .thumb.big { width: 100%; }
 }

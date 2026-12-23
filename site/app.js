@@ -18,6 +18,7 @@ const SHELL = `
     <button data-v="watch">경쟁 채널</button>
     <button data-v="insight">분석</button>
     <button data-v="similar">비슷한 영상</button>
+    <button data-v="download">다운로드</button>
     <button data-v="saved">보관함</button>
   </nav>
 
@@ -82,6 +83,7 @@ const SHELL = `
   <section id="insight" hidden></section>
   <section id="saved" hidden></section>
   <section id="similar" hidden></section>
+  <section id="download" hidden></section>
 
   <section id="listWrap">
     <ol class="list" id="list"></ol>
@@ -513,7 +515,8 @@ function item(v, i, t) {
         stat("채널 평균 대비", times(v.vsAvg)),
         v.vsUsual != null && S.view !== "watch" ? stat("평소 대비", times(v.vsUsual)) : null,
         stat("참여율", v.hidden ? "비공개" : v.eng.toFixed(1) + "%"),
-        h("button", { class: "link", onclick: () => findSimilar(v) }, "비슷한 영상 찾기"))),
+        h("button", { class: "link", onclick: () => findSimilar(v) }, "비슷한 영상 찾기"),
+        h("button", { class: "link", onclick: () => openDownload(v) }, "다운로드"))),
     h("div", { class: "spark-box" },
       saveButton(v),
       S.view === "watch" ? h("div", { class: "score" }, "평소 대비 ", h("b", {}, times(v.vsUsual)))
@@ -540,18 +543,20 @@ function update(resetPaging = true) {
     b.setAttribute("aria-pressed", String(b.dataset.v === S.view));
   }
   const saved = S.view === "saved", insight = S.view === "insight", watch = S.view === "watch";
-  const similar = S.view === "similar";
-  $("filters").hidden = $("kpis").hidden = saved || similar;
-  $("chartCard").hidden = $("listWrap").hidden = saved || insight || similar;
+  const similar = S.view === "similar", download = S.view === "download";
+  $("filters").hidden = $("kpis").hidden = saved || similar || download;
+  $("chartCard").hidden = $("listWrap").hidden = saved || insight || similar || download;
   if (watch) $("chartCard").hidden = true;
   if (insight) $("kpis").hidden = true;
   $("saved").hidden = !saved;
   $("insight").hidden = !insight;
   $("similar").hidden = !similar;
-  if (similar) {
+  $("download").hidden = !download;
+  if (similar || download) {
+    $("watchInfo").hidden = true;
     renderDigest();
     renderSavedCount();
-    return renderSimilar();
+    return similar ? renderSimilar() : renderDownload();
   }
   $("region").hidden = watch;
   $("sort").hidden = $("q").hidden = insight;
@@ -1013,7 +1018,8 @@ function simItem(v, i) {
         stat("평균 속도", fmt(v.vph) + "/시간"),
         stat("구독자 대비", times(v.outlier)),
         stat("참여율", v.eng == null ? "비공개" : v.eng.toFixed(1) + "%"),
-        h("button", { class: "link", onclick: () => findSimilar(v) }, "이 영상으로 다시 찾기"))),
+        h("button", { class: "link", onclick: () => findSimilar(v) }, "이 영상으로 다시 찾기"),
+        h("button", { class: "link", onclick: () => openDownload(v) }, "다운로드"))),
     h("div", { class: "spark-box" },
       saveButton(v),
       h("div", { class: "score" }, "구독자 대비 ", h("b", {}, times(v.outlier)))));
@@ -1052,6 +1058,119 @@ function renderSimilar() {
         : h("p", { class: "empty" }, "비슷한 영상을 찾지 못했습니다. 검색어를 줄이거나 기간을 넓혀 보세요."));
   }
   $("similar").replaceChildren(...parts.filter(Boolean));
+}
+
+// ------------------------------------------------------------------ download (needs downloader/server.py)
+
+// A web page cannot save these videos by itself: the program on this PC serves this page and does the work.
+const DL_ORIGIN = "http://127.0.0.1:8777";
+const DL_QUALITY = [["1080", "1080p까지"], ["best", "최고 화질"], ["720", "720p까지"], ["audio", "소리만"]];
+const DL_STATE = { queued: "대기 중", running: "받는 중", merging: "마무리 중", done: "완료", failed: "실패", cancelled: "취소됨" };
+const DL = { text: "", quality: "1080", error: "", timer: null };
+
+async function dlApi(path, body) {
+  let res;
+  try {
+    res = await fetch("/api/" + path, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch (e) {
+    throw new Error("다운로드 프로그램이 꺼져 있습니다. “다운로드_프로그램_켜기.bat”을 다시 실행해 주세요.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "요청을 처리하지 못했습니다.");
+  return data;
+}
+
+function openDownload(v) {
+  DL.text = videoUrl(v);
+  DL.error = "";
+  setView("download");
+  scrollTo(0, 0);
+}
+
+function renderDownload() {
+  const box = $("download");
+  if (location.origin !== DL_ORIGIN) {
+    box.replaceChildren(h("section", { class: "card notice" },
+      h("h2", {}, "다운로드는 내 PC의 프로그램으로 합니다"),
+      h("ol", {},
+        h("li", {}, "PC의 youtube-hype-tracker 폴더에서 “다운로드_프로그램_켜기.bat”을 더블클릭합니다."),
+        h("li", {}, "자동으로 열리는 화면에서 “다운로드” 탭을 누릅니다.")),
+      h("p", {}, "이미 켜 두었다면 아래 버튼을 누르세요. 휴대폰이나 다른 PC에서는 쓸 수 없습니다."),
+      DL.text ? h("p", {}, "받으려는 주소: " + DL.text) : null,
+      h("a", { class: "btn", href: DL_ORIGIN }, "내 PC 화면 열기")));
+    return;
+  }
+  const input = h("input", { class: "field", type: "text", inputmode: "url", "aria-label": "영상 주소",
+    placeholder: "유튜브·인스타그램·X 영상 주소 붙여넣기", oninput: (e) => { DL.text = e.target.value; } });
+  input.value = DL.text;
+  box.replaceChildren(
+    h("form", { class: "sim-form", onsubmit: async (e) => {
+      e.preventDefault();
+      DL.error = "";
+      try {
+        await dlApi("download", { url: DL.text, quality: DL.quality });
+        DL.text = input.value = "";
+      } catch (err) {
+        DL.error = err.message;
+      }
+      dlPoll();
+    } },
+    input,
+    h("select", { "aria-label": "화질", onchange: (e) => { DL.quality = e.target.value; } },
+      DL_QUALITY.map(([k, label]) => h("option", { value: k, selected: k === DL.quality }, label))),
+    h("button", { class: "btn primary" }, "다운로드")),
+    h("p", { class: "sim-error", id: "dlError", role: "alert", hidden: true }),
+    h("p", { class: "sub-line sim-key" }, "직접 올린 영상이나 사용 허락을 받은 영상만 받으세요. 남의 영상을 그대로 다시 올리면 저작권 문제가 생길 수 있습니다."),
+    h("div", { id: "dlJobs" }));
+  dlPoll();
+}
+
+async function dlPoll() {
+  clearTimeout(DL.timer);
+  if (S.view !== "download") return;
+  let data = null, error = DL.error;
+  try {
+    data = await dlApi("jobs");
+  } catch (e) {
+    error = e.message;
+  }
+  if (S.view !== "download" || !$("dlError")) return;
+  $("dlError").textContent = error;
+  $("dlError").hidden = !error;
+  if (data) $("dlJobs").replaceChildren(...dlJobs(data));
+  clearTimeout(DL.timer);  // two polls may have overlapped
+  const busy = data?.jobs.some((j) => ["queued", "running", "merging"].includes(j.state));
+  DL.timer = setTimeout(dlPoll, busy ? 1000 : 5000);
+}
+
+function dlJobs(data) {
+  const act = (path, body) => async () => {
+    DL.error = "";
+    try { await dlApi(path, body); } catch (e) { DL.error = e.message; }
+    dlPoll();
+  };
+  return [
+    data.ffmpeg ? null : h("p", { class: "sub-line sim-key" }, "ffmpeg가 없어 유튜브 영상은 낮은 화질(보통 360p)로만 받습니다."),
+    h("div", { class: "saved-head" },
+      h("p", { class: "sub-line" }, "저장 폴더: " + data.folder),
+      h("button", { class: "btn", onclick: act("open", {}) }, "폴더 열기")),
+    data.jobs.length ? h("ol", { class: "list" }, data.jobs.map((j) => {
+      const active = ["queued", "running", "merging"].includes(j.state);
+      const detail = [DL_STATE[j.state]];
+      if (j.state === "running" && j.pct != null) detail.push(Math.round(j.pct) + "%");
+      if (j.state === "running" && j.speed) detail.push((j.speed / 1048576).toFixed(1) + "MB/초");
+      if (j.state === "done" && j.height) detail.push(j.height + "p");
+      if (j.state === "done") detail.push(j.files.join(", "));
+      return h("li", { class: "card dl-job" },
+        h("div", { class: "sim-body" },
+          h("a", { class: "title", href: j.url, target: "_blank", rel: "noopener" }, j.title || j.url),
+          h("div", { class: "sub-line" }, detail.join(" · ")),
+          j.error ? h("div", { class: "sub-line dl-error" }, j.error) : null,
+          active ? h("div", { class: "dl-track" }, h("div", { class: "bar-fill", style: `width:${j.pct || 0}%` })) : null),
+        active ? h("button", { class: "btn", onclick: act("cancel", { id: j.id }) }, "취소")
+          : j.state !== "done" ? h("button", { class: "btn", onclick: act("download", { url: j.url, quality: j.quality }) }, "다시 받기") : null);
+    })) : h("p", { class: "empty" }, "받은 영상이 여기에 나옵니다."),
+  ].filter(Boolean);
 }
 
 // ------------------------------------------------------------------ tooltip

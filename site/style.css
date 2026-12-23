@@ -175,6 +175,10 @@ svg.spark .hit { fill: transparent; }
 .sim-body { min-width: 0; }
 .sim-src .btn { margin-top: 8px; white-space: normal; }
 .thumb.big { width: 240px; }
+.dl-job { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.dl-job .sim-body { flex: 1; overflow-wrap: anywhere; }
+.dl-error { color: var(--accent); }
+.dl-track { height: 6px; margin-top: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
 
 .foot { margin-top: 26px; font-size: 0.76rem; color: var(--text-secondary); }
 .tip {

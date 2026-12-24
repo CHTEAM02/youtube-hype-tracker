@@ -32,6 +32,8 @@ When upstream changes, updating a skill replaces local edits. In non-interactive
 
 **Browse skills at:** https://skills.sh/
 
+> **Cloud sessions (this repo):** Node does not use the agent proxy by default, so `npx skills` searches fail with `SKILLS_SEARCH_FAILED`. Prefix commands with `NODE_USE_ENV_PROXY=1`, e.g. `NODE_USE_ENV_PROXY=1 npx -y skills find youtube`. The environment must allow `skills.sh` and `www.skills.sh`.
+
 ## How to Help Users Find Skills
 
 ### Step 1: Understand What They Need

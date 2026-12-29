@@ -15,6 +15,7 @@ collector/youtube_api.py YouTube Data API v3 호출 (표준 라이브러리만 �
 collector/mock_api.py    API 키 없이 테스트하는 가짜 데이터
 site/                    대시보드 (index.html, app.js, style.css)
 .github/workflows/collect.yml  2시간마다 수집 + Pages 배포
+.github/workflows/check.yml    풀 리퀘스트마다 문법·린트·테스트 검사
 ```
 
 스냅샷 기록은 `data` 브랜치에 커밋 하나로 덮어써서 저장소 크기가 늘지 않습니다.
@@ -82,6 +83,7 @@ site/                    대시보드 (index.html, app.js, style.css)
 
 ```powershell
 python collector/collect.py --mock                       # 가짜 데이터로 테스트
+python -m unittest discover -s tests                     # 자동 검사와 같은 테스트 (API 키 불필요)
 $env:YT_API_KEY = "발급받은 키"; python collector/collect.py   # 실제 데이터
 python -m http.server 8000 -d site                         # http://localhost:8000
 ```
